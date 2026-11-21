@@ -78,6 +78,10 @@ def load_mpl():
         matplotlib.use('Agg')
         globals()['plt'] = __import__('matplotlib.pyplot', fromlist=['pyplot'])
         globals()['Patch'] = __import__('matplotlib.patches', fromlist=['patches']).Patch
+        # 统一使用新罗马（Times New Roman）风格字体；容器内无 TNR 时回退到同族衬线字体
+        plt.rcParams['font.family'] = 'serif'
+        plt.rcParams['font.serif'] = ['Times New Roman', 'Liberation Serif', 'DejaVu Serif']
+        plt.rcParams['mathtext.fontset'] = 'stix'
         return True
     except ImportError:
         print('(warn) 未安装 matplotlib, 跳过画图; CSV 报告不受影响 '
@@ -150,16 +154,17 @@ STEPS12 = ['build_ast', 'check_qp', 'prep_plan', 'build_plan', 'pipe', 'after_pi
            'reuse_ast', 'reuse_plan', 'reuse_result', 'set_ast', 'set_plan', 'normalized_ast']
 CK_OFF_STEPS = ['build_ast', 'check_qp', 'prep_plan', 'build_plan', 'pipe', 'after_pipe']
 STEP_COLOR12 = {'build_ast': '#4e79a7', 'check_qp': '#f28e2b', 'prep_plan': '#e15759',
-                'build_plan': '#76b7b2', 'pipe': '#2c5fc4', 'after_pipe': '#59a14f',
+                'build_plan': '#76b7b2', 'pipe': '#f2f2f2', 'after_pipe': '#59a14f',
                 'reuse_ast': '#edc948', 'reuse_plan': '#b07aa1', 'reuse_result': '#ff9da7',
                 'set_ast': '#9c755f', 'set_plan': '#bab0ac', 'normalized_ast': '#86bcb6'}
-LIGHT12 = {'build_plan', 'reuse_ast', 'reuse_result', 'set_plan', 'normalized_ast', 'after_pipe'}
+LIGHT12 = {'build_plan', 'reuse_ast', 'reuse_result', 'set_plan', 'normalized_ast', 'after_pipe',
+           'pipe'}
 
 # pgvector 7 个耗时步骤列（cache=0 时 eval/gcp 一般为空，绘图前按非空过滤）
 STEPS7 = ['parse', 'analyze', 'plan', 'eval', 'gcp', 'exec', 'vin']
-STEP_COLOR7 = {'parse': '#b07aa1', 'analyze': '#f28e2b', 'plan': '#e15759', 'eval': '#76b7b2',
-               'gcp': '#9c755f', 'exec': '#2c5fc4', 'vin': '#edc948'}
-LIGHT7 = {'vin', 'eval'}
+STEP_COLOR7 = {'parse': '#4e79a7', 'analyze': '#b07aa1', 'plan': '#e15759', 'eval': '#76b7b2',
+               'gcp': '#9c755f', 'exec': '#f2f2f2', 'vin': '#edc948'}
+LIGHT7 = {'vin', 'eval', 'exec'}
 # pgvector 占比图只画 4 个核心阶段: 不再显示 eval/gcp/vin 的占比, 柱顶总耗时也
 # 只按这 4 段求和(否则柱子占比合计不足 100%)。
 PG_CHART_STEPS = ['parse', 'analyze', 'plan', 'exec']
@@ -412,9 +417,11 @@ def draw_share(by_dim, sql_types, steps, step_colors, light_set, dim_labels,
     from matplotlib.transforms import blended_transform_factory
     tr = blended_transform_factory(ax.transData, ax.transAxes)
     step_handles = [Patch(facecolor=step_colors[s], label=STEP_DISPLAY.get(s, s)) for s in steps]
-    w = 0.84 / ndim                     # 柱宽：组内 5 根
+    # 下面两行和ax.set_xlim(-0.5, nsql - 0.5)一起用于调整分组柱状图之间的间隔关系
+    w = 0.7 / ndim                     # 柱宽：组内 5 根
+    gap = 1.3                          # 组内柱间距系数
     for j, d in enumerate(dims):
-        xj = [i + (j - (ndim - 1) / 2.0) * (w * 1.04) for i in range(nsql)]   # *1.04=组内柱间留缝
+        xj = [i + (j - (ndim - 1) / 2.0) * (w * gap) for i in range(nsql)]   # *gap=组内柱间留缝
         bottom = [0.0] * nsql
         for s in steps:
             shares, bottoms = [], list(bottom)
@@ -437,20 +444,20 @@ def draw_share(by_dim, sql_types, steps, step_colors, light_set, dim_labels,
                 continue
             tot = row['total']
             ax.text(xi, 101.5, fmt_val(tot), ha='center', va='bottom',   # 柱顶 ms/query 总耗时
-                    fontsize=11.5, color=INK, zorder=5)
+                    fontsize=12, color=INK, zorder=5)
             # 每根柱下方标注其维度（与 QPS 图一致：组内每根柱对应一个维度）
             ax.text(xi, -0.012, _dim_num(d), transform=tr, ha='center', va='top',
-                    fontsize=15, color='#5b6673', clip_on=False)
-    for i in range(0, nsql, 2):
-        ax.axvspan(i - 0.5, i + 0.5, color='#f2f2f2', zorder=0)   # 隔列底色条（浅灰）
+                    fontsize=14, color=INK, clip_on=False)
+    # for i in range(0, nsql, 2):
+    #     ax.axvspan(i - 0.5, i + 0.5, color='#f2f2f2', zorder=0)   # 隔列底色条（浅灰）
     ax.set_xlim(-0.5, nsql - 0.5)
     ax.set_ylim(0, 108)   # 顶部留出总耗时标注空间
     ax.set_yticks([0, 20, 40, 60, 80, 100])
     ax.set_xticks(range(nsql))
     ax.set_xticklabels(sql_types, fontsize=20, color=INK)
     ax.tick_params(axis='x', pad=20)     # 给柱下方的维度标注让位
-    ax.set_ylabel('share of per-query time (%)', fontsize=15, color=MUTED)
-    ax.tick_params(axis='y', labelsize=14, colors=MUTED)
+    ax.set_ylabel('share of per-query time (%)', fontsize=14, color=INK)
+    ax.tick_params(axis='y', labelsize=12, colors=INK)
     ax.grid(axis='y', color=RULE, linewidth=0.7, zorder=0)
     ax.set_axisbelow(True)
     for sp in ('top', 'right'):

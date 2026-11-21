@@ -19,6 +19,11 @@ import matplotlib.pyplot as plt
 import numpy as np
 from PIL import Image
 
+# 统一新罗马（Times New Roman）风格字体
+plt.rcParams['font.family'] = 'serif'
+plt.rcParams['font.serif'] = ['Times New Roman', 'Liberation Serif', 'DejaVu Serif']
+plt.rcParams['mathtext.fontset'] = 'stix'
+
 try:
     from chart_export import panel_png, save_chart, trim_white
 except ImportError:  # support `python -m benchmark.<script>`
@@ -79,15 +84,16 @@ def main():
                     fontsize=22, color='#c0392b')
             continue
         # 行的宽高比与图片一致，aspect='auto' 只是贴满格子，不会产生拉伸
-        ax.imshow(im, aspect='auto')
+        # interpolation='none'：EPS 内嵌面板原始像素（约 375 dpi），避免后端按 170 dpi 重采样导致文字发虚
+        ax.imshow(im, aspect='auto', interpolation='none')
         ax.axis('off')                   # 子图不画长标题, 库名放在紧贴面板的标签行
-        ax.set_title('%s' % name, loc='left', fontsize=12.5,
+        ax.set_title('%s' % name, loc='left', fontsize=11.5,
                      color='#2c3e50', pad=1)
 
     fig.suptitle('QPS comparison (concurrency=8) — four databases\n'
-                 'QPS (queries/sec)',
+                 'x: SQL formulation; y: QPS (queries/sec)',
                  fontsize=15, color='#2c3e50', y=0.988, linespacing=1.25)
-    save_chart(fig, OUT_PATH, raster_cache=False, compress=False, facecolor='white', pad_inches=0.02)
+    save_chart(fig, OUT_PATH, raster_cache=False, compress=True, facecolor='white', pad_inches=0.02)
     plt.close(fig)
     print('[OK] %s' % OUT_PATH)
 

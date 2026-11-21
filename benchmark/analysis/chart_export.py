@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 CACHE_DIRNAME = ".png_cache"
@@ -35,7 +36,10 @@ def _compress_eps(path: str) -> None:
     """
     gs = shutil.which("gs")
     if not gs:
+        print('[warn] 未找到 Ghostscript(gs)，跳过 EPS 压缩(文件会很大): %s' % path,
+              file=sys.stderr)
         return
+    before = os.path.getsize(path)
     tmp = path + ".gs.tmp"
     cmd = [gs, "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE",
            "-sDEVICE=eps2write", "-dEPSCrop",
@@ -53,9 +57,13 @@ def _compress_eps(path: str) -> None:
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             Path(tmp).unlink(missing_ok=True)
+            print('[warn] Ghostscript 压缩失败，EPS 保持未压缩(文件会很大): %s' % path,
+                  file=sys.stderr)
             return
     if Path(tmp).exists() and Path(tmp).stat().st_size > 0:
         os.replace(tmp, path)
+        print('[ok] EPS 压缩: %.1f MB -> %.1f MB (%s)'
+              % (before / 1e6, os.path.getsize(path) / 1e6, os.path.basename(path)))
 
 
 def save_chart(fig, path: str | os.PathLike, *, raster_cache: bool = True,

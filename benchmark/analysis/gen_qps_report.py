@@ -46,6 +46,10 @@ MS_SRC = 'myscale-benchmark-results.csv'
 PG_SRC = 'pgvector_benchmark_results.csv'          # 旧 run.py 结果(仅 --legacy-charts 使用)
 PG_LOOP_SRC = 'pgvector-benchmark-results.csv'     # run-benchmark-loop.sh 产出
 DEFAULT_CONCURRENCY = '8'                          # 默认只取 8 并发的数据
+GROUP_STEP = 1.45                                  # 相邻 sql_type / 维度分组中心距：改大则组间空隙更大
+BLOCK_SPD = 2.05                                   # 分块图内相邻 SQL 类型子簇中心距
+BLOCK_GAP = 0.40                                   # 分块图相邻维度块间距
+BLOCK_CW = 1.2                                    # 分块图每组柱子的总占用宽度
 
 # plan-cache 相关布尔列（表头固定；engine 值即数据库名）
 ENG_COL = {
@@ -244,52 +248,20 @@ def color_of(f):
                            '#9aa5b1')
 
 
-def _annotate(ax, bars, vals, base_vals, maxv, top_off=0.03, mult_off=0.02,
-              qps_color='white', qps_size=16, mult_color='#c0392b', mult_size=15):
-    """统一柱状图标注规则（用于 QPS 所有图）：
-      - 只有基准柱显示 QPS：默认纵向写在柱体内部(白字)，柱太短则改到柱顶。
-      - 非基准柱不体现 QPS，只在其柱状图顶部标相对基准的倍数。
-      - 倍数保留 2 位小数。
-      - 一张图统一：基准柱都够高才写柱内，否则全部基准柱改柱顶写 QPS。
-      参数含义：base_vals[i]=None 代表该柱为基准柱(显示 QPS)；否则为非基准柱(柱顶只标倍数)。
-                hmin 阈值=maxv*0.05，可调；maxv 为该图的 y 轴上限(决定各柱高度)。"""
-    hmin = maxv * 0.05                      # 柱高阈值：基准柱低于此高度视为"太短"，改小则矮基准柱也标 QPS
-    base_heights = [v for (v, bv) in zip(vals, base_vals) if bv is None and v > 0]
-    inside = bool(base_heights) and all(v >= hmin for v in base_heights)   # 基准柱都够高才把 QPS 写柱内(全图统一)
-    for (b, v, bv) in zip(bars, vals, base_vals):
-        cx = b.get_x() + b.get_width() / 2
-        if v <= 0:
-            continue
-        if bv is None:                      # 基准柱：显示 QPS（柱内或柱顶，均纵向）
-            if inside:
-                ax.text(cx, v * 0.5, '%.0f' % v, ha='center', va='center',
-                        fontsize=qps_size, color=qps_color, rotation=90)
-            else:
-                ax.text(cx, v + maxv * top_off, '%.0f' % v, ha='center', va='bottom',
-                        fontsize=qps_size + 0.8, color=mult_color, fontweight='bold', rotation=90)
-        elif bv > 0:                        # 非基准柱：只在柱顶纵向显示相对基准的倍数(保留 2 位)，不显示 QPS
-            ax.text(cx, v + maxv * mult_off, 'x%.2f' % (v / bv), ha='center', va='bottom',
-                    fontsize=mult_size, color=mult_color, fontweight='bold', rotation=90)
-
-
 def grouped_chart(ax, data, profs, T, title, meta, base, speed_flag, color, cn, off_key,
                   xlabel_fn=None, legend_loc='upper left', legend_anchor=None,
                   top_margin=None):
     """单个 SQL 类型组内 profile 柱对比图：被 build_corr(256 印证图) 与 pg 256 印证图复用，
     对应输出 *_corr_256.eps / pg_corr_256_*.eps。"""
     n = len(profs)
-    x = np.arange(len(T))
-    w = 0.92 / n                              # 柱宽：组内柱子总数越少则单根越宽；0.92 可整体放大/缩小柱宽
+    x = np.arange(len(T)) * GROUP_STEP
+    w = 0.72 / n                              # 柱宽：比原 0.92/n 更细，组内留缝更明显
     top = max(data.get((p, st), 0.0) for p in profs for st in T) * 1.2   # y 轴上限 = 图中最大 QPS 的 1.2 倍
     for i, p in enumerate(profs):
         f = meta['pflag'].get(p, {})
         vals = [data.get((p, st), 0.0) for st in T]
-        bars = ax.bar(x + (i - (n - 1) / 2.0) * w, vals, w * 0.92,   # 柱子之间留 8% 缝宽(0.92)；(i-...)*w 控制组内偏移
-                      color=color(p), label=cn(p), zorder=3)
-        # 统一标注：基准 profile(第 0 个)显示 QPS，其余 profile 柱顶只标相对基准的倍数(2 位)，均纵向显示
-        bv = ([None] * len(T) if i == 0
-              else [data.get((base, st), 0.0) for st in T])   # 基准柱(QPS) / 非基准柱(倍数)参照
-        _annotate(ax, bars, vals, bv, top)
+        ax.bar(x + (i - (n - 1) / 2.0) * w, vals, w * 0.92,   # 柱子之间留 8% 缝宽(0.92)；(i-...)*w 控制组内偏移
+               color=color(p), label=cn(p), zorder=3)
     ax.set_ylim(0, top * (1 + (top_margin or 0.0)))   # top_margin 为顶部额外留白比例(0~1)，用于放置顶部图例
     ax.margins(x=0.02)                              # 自动按柱边距留 2% 最小左右空白，删除图中两边大空白
     ax.set_xticks(x)
@@ -334,10 +306,14 @@ def _plt():
     import matplotlib.pyplot as plt
     if not _FONT_SET[0]:
         _FONT_SET[0] = True
-        font = _pick_cjk_font()
-        if font:
-            plt.rcParams['font.sans-serif'] = [font]
-            plt.rcParams['axes.unicode_minus'] = False
+        # 统一使用新罗马（Times New Roman）风格字体；容器内无 TNR 时回退到同族衬线字体
+        plt.rcParams['font.family'] = 'serif'
+        plt.rcParams['font.serif'] = ['Times New Roman', 'Liberation Serif', 'DejaVu Serif']
+        plt.rcParams['mathtext.fontset'] = 'stix'
+        # font = _pick_cjk_font()
+        # if font:
+        #     plt.rcParams['font.sans-serif'] = [font]
+        #     plt.rcParams['axes.unicode_minus'] = False
     return plt
 
 
@@ -353,10 +329,10 @@ def _block_chart(ax, blocks, T, profs, pflag, getval, block_label, db, use_rc,
     pf = pflag
     nd, ns = len(blocks), len(T)
     # ---- 布局参数（效果微调，改后重跑即可） ----
-    SPD = 1.7     # SQL 类型/子簇中心距：需 > CW 避免柱重叠；改小则子簇更紧凑
-    GAP = 0.12    # 维度块间距：相邻维度块之间的空白(横轴分组间隔)，改小各分组更紧凑
-    CW = 1.58     # 柱组占用宽度：决定每组柱子的横占宽度，增大单根柱子整体变宽(须 < SPD 留缝)
-    w = (barw if barw else CW / 3.0 * 1)   # 单根柱子实际宽度 = 基准宽/柱数；barw 由调用方传入可整体覆盖
+    SPD = BLOCK_SPD   # SQL 类型/子簇中心距：加大使组间空隙更明显
+    GAP = BLOCK_GAP   # 维度块间距：相邻维度块之间的空白(横轴分组间隔)
+    CW = BLOCK_CW     # 柱组占用宽度：减小使柱子更细（须 < SPD 留缝）
+    w = (barw if barw else CW / 3.0)       # 单根柱子槽宽 = 基准宽/柱数；barw 由调用方传入可整体覆盖
     vals = [getval(b, p, st) for b in blocks for p in profs for st in T]
     data_top = max(vals) * 1.2               # y 轴上限 = 图中最大 QPS 的 1.2 倍
     head = data_top * 0.12                   # 维度标题(块标题)占用的纵向高度(data_top 的比例)
@@ -369,7 +345,7 @@ def _block_chart(ax, blocks, T, profs, pflag, getval, block_label, db, use_rc,
             cx = start + s * SPD + SPD / 2
             for i, p in enumerate(profs):
                 v = getval(tab, p, st)
-                ax.bar(cx + (i - 1.0) * w, v, w, color=colr(pf[p]),
+                ax.bar(cx + (i - 1.0) * w, v, w * 0.84, color=colr(pf[p]),
                        label=lbl(pf[p]) if s == 0 and d == 0 else None, zorder=3,
                        edgecolor='none')
         if nd > 1:
@@ -395,28 +371,6 @@ def _block_chart(ax, blocks, T, profs, pflag, getval, block_label, db, use_rc,
     ax.grid(axis='y', color='#dfe6f0', lw=0.8, zorder=1)
     ax.legend(fontsize=7.5, ncol=len(profs), frameon=False, loc='upper right',
               bbox_to_anchor=(1.0, 0.94), reverse=True)   # 图例单行靠右、从右到左(reverse=True)；0.94 使图例下移避开维度标题
-    if nd * ns * len(profs) <= 60:
-        # 统一标注：基准柱(本轴最低缓存档位)显示 QPS(纵向写柱内，柱太短改柱顶)，其它柱顶只标相对基准的倍数(2 位)
-        hmin = data_top * 0.05                    # 柱高阈值：低于此高度视为"太短"
-        basep = profs[0]                      # 基准 profile = 排序后第一档(无缓存/最低缓存档位)
-        for d, tab in enumerate(blocks):
-            start = d * (ns * SPD + GAP)
-            for s, st in enumerate(T):
-                cx = start + s * SPD + SPD / 2
-                bo = getval(tab, basep, st)   # 基准 QPS：非基准柱的倍数参照
-                for i, p in enumerate(profs):
-                    v = getval(tab, p, st)
-                    ox = cx + (i - 1.0) * w
-                    if p == basep and v > 0:  # 基准柱：显示 QPS(纵向)
-                        if v >= hmin:
-                            ax.text(ox, v * 0.5, '%.0f' % v, ha='center', va='center',
-                                    fontsize=4.8, color='white', rotation=90)   # 纵向写柱内
-                        else:
-                            ax.text(ox, v + data_top * 0.03, '%.0f' % v, ha='center', va='bottom',
-                                    fontsize=5.2, color='#c0392b', fontweight='bold', rotation=90)
-                    elif p != basep and bo > 0 and v > 0:   # 非基准柱：只在柱顶纵向显示相对基准的倍数(2 位小数)
-                        ax.text(ox, v + data_top * 0.02, 'x%.2f' % (v / bo), ha='center', va='bottom',
-                                fontsize=5.0, color='#c0392b', fontweight='bold', rotation=90)
 
 
 def ckms_chart(ax, meta, profs, db, use_rc):
@@ -434,7 +388,7 @@ def build_ckms(meta, db):
     plt = _plt()
     norc, rc = core_axes(meta)
     nd, ns = len(meta['tables']), len(meta['types'])
-    extent = nd * (ns * 1.3 + 0.2)   # 估算整图横向跨度：ns*1.3(与上方 SPD 同步)+0.2(与 GAP 同步)，仅用于定画布宽度
+    extent = nd * (ns * BLOCK_SPD + BLOCK_GAP)   # 整图横向跨度（与 _block_chart 布局一致），仅用于定画布宽度
     for tag, profs, use_rc in (('norc', norc, False), ('rc', rc, True)):
         fig, ax = plt.subplots(figsize=(max(9.0, extent * 0.62), 5.0), dpi=200)   # 0.62=横向缩放系数，5.0=图高
         ckms_chart(ax, meta, profs, db, use_rc)
@@ -473,7 +427,6 @@ def build_dim(meta, db):
     输出：ck_dim_qps.eps（或 myscale_dim_qps.eps）。"""
     plt = _plt()
     norc, rc = core_axes(meta)
-    off = norc[0]   # 基准状态 = 不用结果缓存 + 最低缓存档位（一般是无缓存）
     tabs = sorted(meta['tables'], key=_dim_num)   # 维度按大小升序，从左(小)到右(大)排列
     labels = [dim_label(t) for t in tabs]
     pf = meta['pflag']
@@ -481,18 +434,16 @@ def build_dim(meta, db):
     # 使基准柱固定在最左，且 ck / myscale 的 profile 排列逻辑一致。
     profs = norc + rc
     n = len(profs)
-    x = np.arange(len(tabs))
-    bw = 0.9 / n   # 单柱槽宽：n 柱一组，改大柱子更宽
+    x = np.arange(len(tabs)) * GROUP_STEP
+    bw = 0.72 / n   # 单柱槽宽：比原 0.9/n 更细
     allv = {p: [sum(meta['recs'][(t, p, st)] for st in meta['types'] if (t, p, st) in meta['recs']) / len(meta['types']) for t in tabs]
             for p in profs}
     dtop = max(max(v) for v in allv.values()) * 1.2   # y 轴上限 = 图中最大 QPS 的 1.2 倍
-    fig, ax = plt.subplots(figsize=(max(7.0, 2.3 * len(tabs)), 4.8), dpi=200)   # 2.3=每表横向占宽，4.8=图高
+    fig, ax = plt.subplots(figsize=(max(7.0, 3.1 * len(tabs)), 4.8), dpi=200)   # 3.1=每表横向占宽(含组间距)，4.8=图高
     for i, p in enumerate(profs):
         vals = allv[p]
-        bs = ax.bar(x + (i - (n - 1) / 2) * bw, vals, bw * 0.9,
-                    color=color_of(pf[p]), label=cn_of(pf[p]), zorder=3)
-        # 统一标注：基准(off)柱显示 QPS，其余 profile 柱顶只标相对基准的倍数(2 位)，均纵向
-        _annotate(ax, bs, vals, [None] * len(tabs) if p == off else allv[off], dtop)
+        ax.bar(x + (i - (n - 1) / 2) * bw, vals, bw * 0.9,
+               color=color_of(pf[p]), label=cn_of(pf[p]), zorder=3)
     ax.set_xticks(x)
     ax.set_xticklabels(labels, fontsize=8.2)
     ax.set_title('%s vector dimensions · %d profiles · QPS' % (db, n), fontsize=12)
@@ -627,7 +578,7 @@ def build_pg(pg):
         cc = {'pflag': pf}
         # 分块图：数据集(块，低维→高维) × SQL 类型(子簇，两行) × 3 profile（柱宽为默认 0.75 倍）
         nd, ns = len(blocks), len(T)
-        extent = nd * (ns * 1.3 + 0.2)   # 与 _block_chart 的 SPD(1.3)/GAP(0.2) 同步，仅用于定画布宽度
+        extent = nd * (ns * BLOCK_SPD + BLOCK_GAP)   # 整图横向跨度（与 _block_chart 布局一致），仅用于定画布宽度
         for tag, profs, use_rc in (('norc', g['norc'], False), ('rc', g['rc'], True)):
             fig, ax = plt.subplots(figsize=(max(9.0, extent * 0.62), 5.0), dpi=200)   # 0.62=横向缩放系数，5.0=图高
             _block_chart(ax, blocks, T, profs, pf, getval, blabel,
@@ -644,20 +595,17 @@ def build_pg(pg):
         off = g['off']   # 基准状态 = (结果缓存=0, 计划缓存=0)
         PP = [('0', '0'), ('0', '1'), ('0', '2'), ('0', '3'),
               ('1', '0'), ('1', '1'), ('1', '2'), ('1', '3')]   # 8 种状态=(use_query_cache结果缓存, use_cache计划缓存档位)
-        x = np.arange(len(blocks))
+        x = np.arange(len(blocks)) * GROUP_STEP
         nst = len(PP)
-        bw = 0.88 / nst                                    # 单柱宽：8 柱一组，改大柱子更宽
-        fig, ax = plt.subplots(figsize=(max(8.0, 2.3 * len(blocks)), 4.8), dpi=200)   # 2.3=每数据集横向占宽，4.8=图高
-        ov = [g['dim'].get((d, 'text_literal', off), 0.0) or 0.0 for d in blocks]     # 基准(0,0)各数据集 QPS
+        bw = 0.72 / nst                                    # 单柱槽宽：比原 0.88/nst 更细
+        fig, ax = plt.subplots(figsize=(max(8.0, 3.1 * len(blocks)), 4.8), dpi=200)   # 3.1=每数据集横向占宽(含组间距)，4.8=图高
         dtop = max(max([g['dim'].get((d, 'text_literal', c), 0.0) for d in blocks]
                        for c in PP), default=0.0) * 1.2   # y 轴上限 = 图中最大 QPS 的 1.2 倍
         for i, c in enumerate(PP):
             vals = [g['dim'].get((d, 'text_literal', c), 0.0) for d in blocks]
-            bs = ax.bar(x + (i - (nst - 1) / 2) * bw, vals, bw * 0.9,
-                        color=LEVEL_COLOR.get((int(c[0]), int(c[1])), '#9aa5b1'),
-                        label=cn_of_pg(pf[c]), zorder=3)   # 8 个状态柱(s)色=LEVEL_COLOR 统一配色
-            # 统一标注：QPS 纵向写在柱内；基准(0,0)柱柱偏矮时柱顶写 QPS，其它状态柱顶标相对基准的倍数(3 位小数)
-            _annotate(ax, bs, vals, [None] * len(blocks) if c == off else ov, dtop)
+            ax.bar(x + (i - (nst - 1) / 2) * bw, vals, bw * 0.9,
+                   color=LEVEL_COLOR.get((int(c[0]), int(c[1])), '#9aa5b1'),
+                   label=cn_of_pg(pf[c]), zorder=3)   # 8 个状态柱(s)色=LEVEL_COLOR 统一配色
         ax.set_ylim(0, dtop)
         ax.margins(x=0.02)   # 删除图中两边大空白：留 2% 最小左右留白
         ax.set_xticks(x)
@@ -723,29 +671,21 @@ def build_pg_parse(pg):
         sql_types = g['types']
         slabs = ['%s (%s)' % (d[0].replace('pgvector-', '').replace('-', ' '),
                               fmt_rows(d[1])) for d in dims]
-        xs = np.arange(len(dims))
+        xs = np.arange(len(dims)) * GROUP_STEP
         def _style(ax):
             """统一坐标轴样式：只留水平网格线，隐藏上/右边框。"""
             ax.grid(axis='y', color='#dfe6f0', lw=0.8, zorder=0)
             for s in ('top', 'right'):
                 ax.spines[s].set_visible(False)
         def _draw_dims(res, title, fname):
-            """画"维度 × parse 模式"的分组柱图并保存为 ``fname``。
-
-            每维度 3 柱(parse)，strtof 为基准；统一标注规则：QPS 纵写柱内，
-            其它 parse 柱顶标相对 strtof 的倍数(3 位)。
-            """
-            # 每维度 3 柱(parse)，strtof 为基准；统一标注规则：QPS 纵写柱内，其它 parse 柱顶标相对 strtof 的倍数(3 位)
-            fig, ax = plt.subplots(figsize=(max(8.0, 2.0 * len(dims)), 4.6), dpi=200)
-            width = 0.227   # 组内每根柱的槽宽：前版为 0.34，现缩到其 2/3≈0.227，3 柱更细更紧凑
+            """画"维度 × parse 模式"的分组柱图并保存为 ``fname``。"""
+            fig, ax = plt.subplots(figsize=(max(8.0, 2.6 * len(dims)), 4.6), dpi=200)
+            width = 0.18   # 组内每根柱的槽宽：更细的柱体
             maxv = max((res[(d, pm)] for d in dims for pm in pms), default=0.0) or 1.0
-            strtof_vals = [res[(d, 'strtof')] for d in dims]   # 基准(strtof)各维度 QPS，供倍数参照
             for j, pm in enumerate(pms):
                 vals = [res[(d, pm)] for d in dims]
-                bars = ax.bar(xs + (j - 1) * width, vals, width * 0.9,
-                              color=palette.get(pm, '#9aa5b1'), label=pm, zorder=3)
-                bv = [None] * len(dims) if pm == 'strtof' else strtof_vals   # 基准柱不标倍数，其余柱顶标倍数
-                _annotate(ax, bars, vals, bv, maxv)
+                ax.bar(xs + (j - 1) * width, vals, width * 0.9,
+                       color=palette.get(pm, '#9aa5b1'), label=pm, zorder=3)
             ax.set_ylim(0, maxv * 1.2)   # y 轴上限 = 图中最大 QPS 的 1.2 倍
             ax.margins(x=0.02)   # 删除图中两边大空白：留 2% 最小左右留白
             ax.set_xticks(xs); ax.set_xticklabels(slabs, fontsize=7)
@@ -849,50 +789,45 @@ def load_pg_loop(concurrency=DEFAULT_CONCURRENCY, row_count=None):
             'row_count': row_count, 'rounds': rounds, 'samples': samples}
 
 
-CLUSTER_W = 1.0     # 每个维度簇占的横向宽度(组宽单位)
-GROUP_GAP = 0.3     # 相邻 sql_type 组之间的间隔
+CLUSTER_W = 0.92    # 每个维度簇占的横向宽度(组宽单位)，减小使簇内柱子更细
+GROUP_GAP = 0.55    # 相邻 sql_type 组之间的间隔，加大使组间空隙更明显
 
 
-def _draw_dim_qps(recs, dims, modes, T, base, title, fname, color, label,
-                  qps_size=17, mult_size=20):
+def _draw_dim_qps(recs, dims, modes, T, title, fname, color, label):
     """画 "sql_type 组 × 维度簇 × 缓存档位柱" 的 QPS 图并保存。
 
-    每组内按维度(128→1536)分成小簇，簇内并排各缓存档位；
-    基准档(base)柱内标 QPS 值，同维度其它档柱顶标相对基准的倍数(由 _annotate 统一处理)。
-    qps_size/mult_size: 标注字号；pg 每簇 4 柱(柱距窄)由调用方传更小的 mult_size 防止相邻倍数重叠。
+    每组内按维度(128→1536)分成小簇，簇内并排各缓存档位；柱内/柱顶不标任何数值。
     """
     plt = _plt()
     from matplotlib.transforms import blended_transform_factory
     n, nd = len(modes), len(dims)
     group_w = nd * CLUSTER_W + GROUP_GAP           # 每组总宽(含组间距)
     span = len(T) * group_w - GROUP_GAP            # 横轴实际跨度
-    bw = CLUSTER_W * 0.93 / n                      # 单根柱宽(簇宽 86% 均分给各档位)
+    bw = CLUSTER_W * 0.80 / n                      # 单根柱槽宽
     fig, ax = plt.subplots(figsize=(max(12.5, span * 1.05), 4.4), dpi=200)
     tr = blended_transform_factory(ax.transData, ax.transAxes)
-    bars, vals, bvals, maxv = [], [], [], 0.0
+    maxv = 0.0
     for g, st in enumerate(T):
         for j, t in enumerate(dims):
             cx = g * group_w + (j + 0.5) * CLUSTER_W
-            if j % 2 == 0:                          # 偶数簇铺浅底, 便于区分维度簇
-                ax.axvspan(cx - CLUSTER_W / 2.0, cx + CLUSTER_W / 2.0,
-                           color='#f2f2f2', zorder=0, lw=0)
+            # if j % 2 == 0:                          # 偶数簇铺浅底, 便于区分维度簇
+            #     ax.axvspan(cx - CLUSTER_W / 2.0, cx + CLUSTER_W / 2.0,
+            #                color='#f2f2f2', zorder=0, lw=0)
             ax.text(cx, -0.012, str(_dim_num(t)), transform=tr, ha='center', va='top',
-                    fontsize=26, color='#5b6673')
+                    fontsize=20, color='#182230')
             for i, m in enumerate(modes):
                 v = recs.get((t, m, st), 0.0)
-                bar = ax.bar(cx + (i - (n - 1) / 2.0) * bw, v, bw * 0.92,
-                             color=color(m), zorder=3,
-                             label=(label(m) if (g == 0 and j == 0) else None))
-                bars.append(bar[0])
-                vals.append(v)
-                bvals.append(None if i == 0 else recs.get((t, base, st), 0.0))
+                ax.bar(cx + (i - (n - 1) / 2.0) * bw, v, bw * 0.80,
+                       color=color(m), zorder=3,
+                       label=(label(m) if (g == 0 and j == 0) else None))
                 maxv = max(maxv, v)
-    top = maxv * 1.2
-    ax.set_ylim(0, top * 1.10)                      # 顶部留白给图例与倍数标注
-    _annotate(ax, bars, vals, bvals, top, qps_size=qps_size, mult_size=mult_size)
+    top = maxv
+    if not SUPPRESS_TITLES:
+        top = maxv * 1.3
+    ax.set_ylim(0, top)                             # 柱顶不再标注，顶部只需少量留白
     ax.set_xlim(-0.2, span + 0.2)
     ax.set_xticks([g * group_w + nd * CLUSTER_W / 2.0 for g in range(len(T))])
-    ax.set_xticklabels(T, fontsize=32)
+    ax.set_xticklabels(T, fontsize=24)
     ax.tick_params(axis='x', pad=26)                 # 给簇下方的维度标注让位
     ax.set_ylabel('QPS (queries/sec)', fontsize=17)
     if not SUPPRESS_TITLES:
@@ -933,7 +868,7 @@ def build_ckms_qps(db, meta, concurrency, tables, sql_types, fname):
     dims = dims_with_base(meta['recs'], tables, base, T)
     if not dims or not T:
         raise SystemExit('[ERR] %s 无可用 QPS 数据(检查 -t/--sql-types 或结果 CSV)' % db)
-    _draw_dim_qps(meta['recs'], dims, modes, T, base,
+    _draw_dim_qps(meta['recs'], dims, modes, T,
                   '%s · concurrency=%s · avg of %s · baseline=no plan cache · %s dims'
                   % (db, concurrency, runs_txt(meta.get('rounds')), len(dims)),
                   fname, lambda p: color_of(pflag[p]), lambda p: cn_of(pflag[p]))
@@ -951,12 +886,11 @@ def build_pg_qps(pg, concurrency, tables, sql_types, fname):
     dims = dims_with_base(pg['recs'], tables, base, T)
     if not dims or not T:
         raise SystemExit('[ERR] pgvector 无可用 QPS 数据(检查 -t/--sql-types 或结果 CSV)')
-    _draw_dim_qps(pg['recs'], dims, modes, T, base,
+    _draw_dim_qps(pg['recs'], dims, modes, T,
                   'pgvector · concurrency=%s · row_count=%s · avg of %s · baseline=raw (no plan cache)'
                   % (concurrency, pg['row_count'], runs_txt(pg.get('rounds'))),
                   fname, lambda m: PG_MODE_COLOR.get(m, '#9aa5b1'),
-                  lambda m: PG_MODE_LABEL.get(m, m),
-                  qps_size=14, mult_size=14)   # pg 每簇 4 柱、柱距窄，基准 QPS 与倍数字号调小防止重叠
+                  lambda m: PG_MODE_LABEL.get(m, m))
 
 
 def parse_args():
