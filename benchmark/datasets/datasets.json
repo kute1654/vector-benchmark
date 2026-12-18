@@ -81,7 +81,7 @@
     "result_group": "vector_search",
     "vector_size": 768,
     "vector_count": 1000000,
-    "queries_pool_size": 1000,
+    "queries_pool_size": 10000,
     "distance": "cosine",
     "type": "h5",
     "path": "downloads/laion-1m-test-ip.hdf5",

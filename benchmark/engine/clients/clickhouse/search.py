@@ -366,7 +366,7 @@ class ClickHouseSearcher(BaseSearcher):
 
         每个配置参数都是独立的一等参数，参照 MyScale 实现方式：
           - vector_query_plan_cache:              启用/关闭查询计划缓存 (0/1)
-          - vector_use_cast:                      启用/关闭 CAST 向量 (0/1)
+          - enable_vector_rewrite:                      启用/关闭 CAST 向量 (0/1)
           - vector_query_plan_cache_only_vector:  仅缓存向量的查询计划 (0/1)
           - vector_only_cache_query_plan:         仅缓存 QueryPlan，不缓存完整执行计划 (0/1)
           - use_query_cache:                      启用/关闭查询结果缓存 (0/1)
@@ -385,7 +385,7 @@ class ClickHouseSearcher(BaseSearcher):
         # 因 vector_only_cache_query_plan=1 必须 vector_query_plan_cache=1,
         # 有效组合可由 2*2 压缩为 [0,1,2] 三种。
         cache_mode_enc = _to_int((search_params or {}).get("vector_query_plan_cache", 0), 0)
-        CAST_mode = _to_int((search_params or {}).get("vector_use_cast", 0), 0)
+        rewrite_mode = _to_int((search_params or {}).get("enable_vector_rewrite", 0), 0)
         only_vector = _to_int((search_params or {}).get("vector_query_plan_cache_only_vector", 0), 0)
         # use_query_cache: 独立控制查询结果缓存，不从 cache_mode 推导
         query_cache = _to_int((search_params or {}).get("use_query_cache", 0), 0)
@@ -400,7 +400,7 @@ class ClickHouseSearcher(BaseSearcher):
             only_vector = 0
 
         set_cache_sql = f"SET vector_query_plan_cache = {cache_mode}"
-        set_cast_sql = f"SET vector_use_cast = {CAST_mode}"
+        set_cast_sql = f"SET enable_vector_rewrite = {rewrite_mode}"
         set_only_vector_sql = f"SET vector_query_plan_cache_only_vector = {only_vector}"
         set_query_cache_sql = f"SET use_query_cache = {query_cache}"
         set_only_cache_query_plan_sql = f"SET vector_only_cache_query_plan = {only_cache_query_plan}"

@@ -1,0 +1,657 @@
+[
+  {
+    "name": "clickhouse-sift-128-euclidean",
+    "engine": "clickhouse",
+    "dataset": "sift-128-euclidean",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "vector_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache": [0,1],
+      "sql_type": [
+        "normal",
+        "cast",
+        "cast_array",
+        "raw_bytes",
+        "raw_bytes_x"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "clickhouse-nytimes-256-angular",
+    "engine": "clickhouse",
+    "dataset": "nytimes-256-angular",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "vector_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache": [0,1],
+      "sql_type": [
+        "normal",
+        "cast",
+        "cast_array",
+        "raw_bytes",
+        "raw_bytes_x"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "clickhouse-hnsw-laion-768-1m-ip",
+    "engine": "clickhouse",
+    "dataset": "laion-768-1m-ip",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "vector_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache": [0,1],
+      "sql_type": [
+        "normal",
+        "cast",
+        "cast_array",
+        "raw_bytes",
+        "raw_bytes_x"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "clickhouse-hnsw-gist-960-euclidean-l2",
+    "engine": "clickhouse",
+    "dataset": "gist-960-euclidean-l2",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "vector_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache": [0,1],
+      "sql_type": [
+        "normal",
+        "cast",
+        "cast_array",
+        "raw_bytes",
+        "raw_bytes_x"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "clickhouse-dbpedia-openai-1000k-angular",
+    "engine": "clickhouse",
+    "dataset": "dbpedia-openai-1000k-angular",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "vector_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache": [0,1],
+      "sql_type": [
+        "normal",
+        "cast",
+        "cast_array",
+        "raw_bytes",
+        "raw_bytes_x"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "myscale-sift-128-euclidean",
+    "engine": "myscale",
+    "dataset": "sift-128-euclidean",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "enable_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache":[0,1],
+      "sql_type": [
+        "normal",
+        "cast",
+        "cast_array",
+        "raw_bytes",
+        "raw_bytes_x"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "myscale-nytimes-256-angular",
+    "engine": "myscale",
+    "dataset": "nytimes-256-angular",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "enable_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache":[0,1],
+      "sql_type": [
+        "normal",
+        "cast",
+        "cast_array",
+        "raw_bytes",
+        "raw_bytes_x"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "myscale-hnsw-laion-768-1m-ip",
+    "engine": "myscale",
+    "dataset": "laion-768-1m-ip",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "enable_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache":[0],
+      "sql_type": [
+        "normal",
+        "cast",
+        "cast_array",
+        "raw_bytes",
+        "raw_bytes_x"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "myscale-hnsw-gist-960-euclidean-l2",
+    "engine": "myscale",
+    "dataset": "gist-960-euclidean-l2",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "enable_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache":[0,1],
+      "sql_type": [
+        "normal",
+        "cast",
+        "cast_array",
+        "raw_bytes",
+        "raw_bytes_x"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "myscale-dbpedia-openai-1000k-angular",
+    "engine": "myscale",
+    "dataset": "dbpedia-openai-1000k-angular",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "enable_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache":[0,1],
+      "sql_type": [
+        "normal",
+        "cast",
+        "cast_array",
+        "raw_bytes",
+        "raw_bytes_x"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "pgvector-sift-128-euclidean",
+    "engine": "pgvector",
+    "dataset": "sift-128-euclidean",
+    "connection_params": {
+      "table": "benchmark_sift_128"
+    },
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "enable_query_plan_cache": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "sql_type": [
+        "text_literal",
+        "array_int_cast",
+        "array_real_cast",
+        "with_array_cast"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "pgvector-nytimes-256-angular",
+    "engine": "pgvector",
+    "dataset": "nytimes-256-angular",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "enable_query_plan_cache": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "sql_type": [
+        "text_literal",
+        "array_int_cast",
+        "array_real_cast",
+        "with_array_cast"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "pgvector-hnsw-laion-768-1m-ip",
+    "engine": "pgvector",
+    "dataset": "laion-768-1m-ip",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "enable_query_plan_cache": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "sql_type": [
+        "text_literal",
+        "array_int_cast",
+        "array_real_cast",
+        "with_array_cast"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "pgvector-hnsw-gist-960-euclidean-l2",
+    "engine": "pgvector",
+    "dataset": "gist-960-euclidean-l2",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "enable_query_plan_cache": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "sql_type": [
+        "text_literal",
+        "array_int_cast",
+        "array_real_cast",
+        "with_array_cast"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "pgvector-dbpedia-openai-1000k-angular",
+    "engine": "pgvector",
+    "dataset": "dbpedia-openai-1000k-angular",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "enable_query_plan_cache": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "sql_type": [
+        "text_literal",
+        "array_int_cast",
+        "array_real_cast",
+        "with_array_cast"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": [1],
+      "top": [10],
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      }
+    }
+  },
+  {
+    "name": "polardb-deep-image-96-angular",
+    "engine": "polardb",
+    "dataset": "deep-image-96-angular",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "enable_query_plan_cache": [
+        0,
+        1
+      ],
+      "vector_in_parse_mode": ["strtof", "inline", "fast_float"],
+      "sql_type": [
+        "text_pase_op",
+        "pase_fn_text",
+        "pase_fn_array",
+        "pase_fn_array_extra",
+        "order_by_op",
+        "with_pase_fn_array",
+        "with_pase_fn_text",
+        "prepared"
+      ],
+      "use_query_cache": [
+        0,
+        1
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": 1,
+      "top": 10,
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      },
+      "enable_seqscan": 0
+    }
+  },
+  {
+    "name": "polardb-sift-128-euclidean",
+    "engine": "polardb",
+    "dataset": "sift-128-euclidean",
+    "connection_params": {
+      "table": "benchmark_sift_128"
+    },
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "enable_query_plan_cache": [
+        0,
+        1
+      ],
+      "vector_in_parse_mode": ["strtof", "inline", "fast_float"],
+      "sql_type": [
+        "text_pase_op",
+        "pase_fn_text",
+        "pase_fn_array",
+        "pase_fn_array_extra",
+        "order_by_op",
+        "with_pase_fn_array",
+        "with_pase_fn_text",
+        "prepared"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": 1,
+      "top": 10,
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      },
+      "enable_seqscan": 0
+    }
+  },
+  {
+    "name": "polardb-nytimes-256-angular",
+    "engine": "polardb",
+    "dataset": "nytimes-256-angular",
+    "upload_params": {
+      "index_params": {
+        "ef_c": 200,
+        "m": 32
+      },
+      "optimize": true,
+      "index_type": "HNSWFLAT",
+      "enable_query_plan_cache": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "use_query_cache": [
+        0,
+        1
+      ],
+      "vector_in_parse_mode": ["strtof", "inline", "fast_float"],
+      "sql_type": [
+        "text_pase_op",
+        "pase_fn_text",
+        "pase_fn_array",
+        "pase_fn_array_extra",
+        "order_by_op",
+        "with_pase_fn_array",
+        "with_pase_fn_text"
+      ],
+      "search_number": 1
+    },
+    "search_params": {
+      "parallel": 1,
+      "top": 10,
+      "test_duration": 1,
+      "params": {
+        "ef_s": [
+          100
+        ]
+      },
+      "enable_seqscan": 0
+    }
+  }
+]

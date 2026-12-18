@@ -18,10 +18,14 @@
        每个 searcher 格子开始前，客户端会先连发一组会话级 SET 语句，日志里
        表现为一簇连续"管理记录"（无 Interpreter、无 reuse*，仅 build ast /
        check query_plan / prepare query plan 前段）。以"SET 簇 + 直到下一簇
-       的 SELECT 主体"为一个格子；预热与旧表遗留的格子都在最前方，取最后
-       N 个格子即与结果 CSV 的 N 行一一对应，profile/sql_type 按 CSV 行序
-       翻译（client CSV 无 settings_profile 列时按缓存参数列推导）。
-       每个格子若含 k 个 searcher（同格多次压测），按 len//N 归并。
+       的 SELECT 主体"为一个格子。格子与结果 CSV 行**按 profile 的缓存标记签名
+       做滑动窗口匹配**（off=(0,0,0)、query_off=(0,0,1)、plan_cache=(1,0,0)、
+       only_plan_*=(0,1,0)、query_plan_*=(1,0,1)、query_only_plan_*=(0,1,1)），
+       可自动跳过前导预热/杂散格与尾部被中断的残缺格，不再依赖"取末尾 N 格"；
+       profile/sql_type 仍按 CSV 行序翻译（CSV 无 settings_profile 列时按缓存
+       参数列推导）。每个格子若含 k 个 searcher（同格多次压测），按 len//N 归并。
+       日志被轮转截断（格子数不足）时自动补读最近的 .gz 轮转日志，并与 CSV
+       末尾行对齐（--rotated 控制补读个数，默认 3）。
     2) 兜底【冷锚模板】(sh 每轮迭代都重放 SET 行, SET 簇不再是格边界)：
        * plan_cache 每组在最前, 其"写计划缓存冷查询"(setAst+setPlan) 锁定测试起点,
          可忽略开始前的作废干扰日志; 每组 sql_type 的 4 个写缓存冷写严格交替
@@ -36,8 +40,31 @@
   各步骤耗时 -> 每个阶段收集该批全部查询的计时段(us)，去掉最大值与最小值
   后取平均(ms)；若该阶段只出现 1 个值则直接取其耗时。冷查询(写缓存)的
   极端大值会被 max 削除，因此无需单独区分冷/热时间。
+
+新版日志（MyScale fork 现状）：
+  每条 SQL 一行，阶段用 ';' 分隔，例如
+    2026.12.01 14:32:23.936246 [ 1090894 ] {uuid} <Error> executeQuery:
+        build ast:388us;before build query tree:42us;build query tree:649us;...;
+  该格式由 parse_new_log 自动识别（旧格式无 ';' 分隔），不再需要按 CSV 行
+  切批对齐，而是直接对整段日志统计：
+    * 总次数 = 解析到的 executeQuery 条数；
+    * 每个阶段：出现次数 n、耗时总和 sum_us；
+    * 加权平均 = sum_us / 总次数（等价于 n/总次数 × 出现时的平均耗时）。
+  输出两张 CSV：
+    --out                        每段一行; 含 set_queries/select_queries, 阶段列为
+                                 <阶段>_weighted_ms (= SET 加权平均 + SELECT 加权平均)
+    <out 同名前缀>.stages.csv    每阶段一行, 分别给出 SET / SELECT 的加权平均与合计
+  说明: 一条 prepare 查询 = 一条 SET + 一条 SELECT, 因此阶段合计按
+        "SET 加权平均 + SELECT 加权平均" 计算, 不能把两类混在一起做平均。
+        MS 新日志带 SQL=... 前缀时直接按文本分类; CK 等无 SQL 文本的日志在
+        prepare 模式下按阶段特征区分 (SET 没有 build/reuse query plan)。
+  一段通常对应一个日志切片（表 × sql_type × plan_mode × count）。
+  另提供 --manifest 模式：读取 myscale-benchmark.sh 的切片清单, 把同一张表的
+  多个切片合并分析, 每张表只写两个 CSV（单次汇总 + 详情汇总）:
+    <out-dir>/myscale-<cache_level>-<表>-log-analysis.csv
+    <out-dir>/myscale-<cache_level>-<表>-log-analysis.stages.csv
 """
-import re, os, sys, csv, argparse
+import re, os, sys, csv, gzip, argparse, time
 from bisect import bisect_left
 from collections import OrderedDict
 
@@ -58,22 +85,50 @@ DB_LOG_PATH = {
 }
 
 SQL_TYPES = ["normal", "cast", "cast_array", "raw_bytes", "raw_bytes_x"]
-PROFILE_ORDER = ["plan_cache", "off", "only_plan_cache",
-                 "query_off", "query_plan_cache", "query_only_plan_cache"]
+# 10 种缓存状态, 顺序与 clickhouse-benchmark.sh 的 SETTINGS_GROUPS 主循环一致
+# (sql_type 外层、profile 内层)。cast 变体在各自缓存档位下额外打开向量字面量改写。
+PROFILE_ORDER = [
+    "plan_cache", "off", "plan_cast",
+    "only_plan_cache", "only_plan_cast",
+    "query_plan_cache", "query_off", "query_plan_cast",
+    "query_only_plan_cache", "query_only_plan_cast",
+]
 
 # 各数据库在各自 test 脚本 SETTINGS_GROUPS 中的实际 profile 名称
 # (内部统一用 PROFILE_ORDER 的"规范名"驱动逻辑, 输出时翻译为数据库实际名称)。
 PROFILE_NAME_MAP = {
     "myscale": {
         "off": "off", "plan_cache": "plan_cache", "only_plan_cache": "only_plan_cache",
+        "plan_cast": "plan_cast", "only_plan_cast": "only_plan_cast",
         "query_off": "query_off", "query_plan_cache": "query_plan_cache",
         "query_only_plan_cache": "query_only_plan_cache",
+        "query_plan_cast": "query_plan_cast", "query_only_plan_cast": "query_only_plan_cast",
     },
     "clickhouse": {
         "off": "ck_off", "plan_cache": "ck_plan_cache", "only_plan_cache": "ck_only_plan_cache",
+        "plan_cast": "ck_plan_cast", "only_plan_cast": "ck_only_plan_cast",
         "query_off": "result_off", "query_plan_cache": "result_plan_cache",
         "query_only_plan_cache": "result_only_plan_cache",
+        "query_plan_cast": "result_plan_cast", "query_only_plan_cast": "result_only_plan_cast",
     },
+}
+
+# 每个 sql_type 内会产生"写缓存冷查询"(setAst/normalizedAST) 的 profile 顺序,
+# 与 clickhouse-benchmark.sh 的 SETTINGS_GROUPS 一致。True=setAst, False=normalizedAST。
+# 序列用于兜底冷锚切分: 每 8 个冷锚归一个 sql_type。
+DB_COLD_PROFILES = {
+    "myscale": [
+        ("plan_cache", True), ("plan_cast", True),
+        ("only_plan_cache", False), ("only_plan_cast", False),
+        ("query_plan_cache", True), ("query_plan_cast", True),
+        ("query_only_plan_cache", False), ("query_only_plan_cast", False),
+    ],
+    "clickhouse": [
+        ("plan_cache", True), ("only_plan_cache", False),
+        ("plan_cast", True), ("only_plan_cast", False),
+        ("query_plan_cache", True), ("query_only_plan_cache", False),
+        ("query_plan_cast", True), ("query_only_plan_cast", False),
+    ],
 }
 
 # 注意: 阶段耗时可能是**小数微秒**(如 "build query plan:0.09us", 亚微秒精度),
@@ -82,10 +137,11 @@ RE_TIMING = re.compile(
     r"^(\d{4})\.(\d{2})\.(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d+)\s+\[ *(\d+) \]\s+"
     r"\{([0-9a-fA-F-]+)\}\s+<\w+>\s+(\w+):\s*(.+?):(\d+(?:\.\d+)?)us\s*$"
 )
-STAGE_COLS = ["build_ast", "check_qp", "prep_plan", "build_plan", "pipe",
+STAGE_COLS = ["rewrite_sql", "build_ast", "check_qp", "prep_plan", "build_plan", "pipe",
               "after_pipe", "reuse_ast", "reuse_plan", "reuse_result",
               "set_ast", "set_plan", "normalized_ast"]
 STAGE_MAP = {
+    "rewrite sql": "rewrite_sql",
     "build ast": "build_ast", "check query_plan": "check_qp",
     "prepare query plan": "prep_plan", "build query plan": "build_plan",
     "reuse ast": "reuse_ast", "reuse query plan": "reuse_plan",
@@ -93,6 +149,29 @@ STAGE_MAP = {
     "buildQueryPipeline": "pipe", "after buildQueryPipeline": "after_pipe",
     "setAst": "set_ast", "setPlan": "set_plan", "normalizedAST": "normalized_ast",
 }
+
+# ---------------------------------------------------------------------------
+# 新版日志格式: 一条 SQL 一行 executeQuery, 各阶段用 ';' 分隔, 形如
+#   2026.12.01 14:32:23.936246 [ 1090894 ] {uuid} <Error> executeQuery:
+#       build ast:388us;before build query tree:42us;build query tree:649us;...;
+# 旧格式每个阶段单独一行、按 query_id 归并 (见 parse_log/RE_TIMING)。
+# 两种格式自动识别: 只要有一条 executeQuery 行里出现 >=2 个 ';' 分隔的阶段,
+# 就按新版解析; 否则回落到旧版 (ClickHouse / 历史日志)。
+# ---------------------------------------------------------------------------
+NEW_EXEC_RE = re.compile(
+    r"^(\d{4})\.(\d{2})\.(\d{2}) (\d{2}):(\d{2}):(\d{2})\.(\d+)\s+\[\s*(\d+)\s*\]\s+"
+    r"\{([0-9a-fA-F-]+)\}\s+<\w+>\s+(\w+):\s*(.+)$"
+)
+# 阶段名允许含空格 (如 "before build query tree"); 值可能是小数微秒。
+NEW_PAIR_RE = re.compile(r"([^:;]+?):(\d+(?:\.\d+)?)us")
+# 日志行里可能直接以 SQL 片段开头 (没有 "SQL=" 前缀), 用这些前缀识别并剥掉。
+SQL_KEYWORDS = ("SET ", "SELECT ", "WITH ", "INSERT ", "ALTER ", "CREATE ",
+                "DROP ", "OPTIMIZE ", "SYSTEM ", "TRUNCATE ")
+# 额外的日志点: MergeTreeDataSelectExecutor 单独打一行近似最近邻耗时,
+# 与同 query_id 的 executeQuery 行配对后合并成该查询的一个阶段:
+#   <logger>: calculateApproximateNearestNeighbors=660us
+ANN_STAGE = "calculateApproximateNearestNeighbors"
+ANN_RE = re.compile(r"calculateApproximateNearestNeighbors\s*=\s*(\d+(?:\.\d+)?)us")
 
 
 def line_ts_us(g):
@@ -108,17 +187,42 @@ def line_ts_us(g):
             ((int(hh) * 3600 + int(mm) * 60 + int(ss)) * 1000000) + int(sus))
 
 
-def parse_log(log_path):
+def _iter_log_lines(path):
+    """逐行读取日志；自动识别 .gz（日志轮转后的历史文件）。"""
+    if path.endswith(".gz"):
+        with gzip.open(path, "rt", encoding="utf-8", errors="replace") as f:
+            yield from f
+    else:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            yield from f
+
+
+_INTERNED = {}
+
+def _intern(value):
+    """复用重复出现的短字符串(阶段名/组件名)，百万级查询时可省下数百 MB。"""
+    return _INTERNED.setdefault(value, value)
+
+
+def parse_log(log_paths, keep_raw=False, into=None):
     """收集每条查询(query_id)的起始时间、组件前缀集合与各阶段计时段(us)。
+
+    ``log_paths`` 可以是单个路径或路径列表（用于把轮转日志一起解析）。
+    ``keep_raw`` 只在 ``--print-splits`` 需要人工核对切分点时打开；默认不保存
+    原始行，避免百万级查询时把日志内容全驻留内存（5.5M 行的日志里 raws
+    曾占到数 GB）。
 
     返回 {qid: rec}，其中 rec["comps"] 记录该 query 出现过的 executeQuery /
     InterpreterSelectWithUnionQuery / InterpreterSelectQueryAnalyzer 前缀，用于
-    区分真正的 SELECT 与 SET/DROP 管理语句。rec["raws"] 保留该查询出现的全部
-    原始日志行(切分点核对用)。
+    区分真正的 SELECT 与 SET/DROP 管理语句。
     """
-    queries = OrderedDict()
-    with open(log_path, "r", encoding="utf-8", errors="replace") as f:
-        for line in f:
+    if isinstance(log_paths, str):
+        log_paths = [log_paths]
+    queries = into if into is not None else OrderedDict()
+    for path in log_paths:
+        if not os.path.exists(path):
+            continue
+        for line in _iter_log_lines(path):
             tm = RE_TIMING.match(line)
             if not tm:
                 continue
@@ -126,16 +230,16 @@ def parse_log(log_path):
             ts = line_ts_us(tm.groups())
             rec = queries.get(qid)
             if rec is None:
-                rec = queries[qid] = {"ts_us": ts, "thread": thread,
-                                      "comps": set(), "stages": OrderedDict(),
-                                      "raws": []}
+                rec = queries[qid] = {"ts_us": ts,
+                                      "comps": set(), "stages": {}}
             elif ts < rec["ts_us"]:
                 rec["ts_us"] = ts
-            rec["comps"].add(comp)
-            rec["stages"][stage] = float(us)
-            rec["raws"].append(line.rstrip("\n"))
-            if len(rec["raws"]) > 200:
-                del rec["raws"][:-200]
+            rec["comps"].add(_intern(comp))
+            rec["stages"][_intern(stage)] = float(us)
+            if keep_raw:
+                rec.setdefault("raws", []).append(line.rstrip("\n"))
+                if len(rec["raws"]) > 200:
+                    del rec["raws"][:-200]
     return queries
 
 
@@ -149,7 +253,7 @@ def print_split_points(batches, queries):
         r = queries[qids[0]]
         print(f"\n--- 批 #{bi+1}: profile={prof}  sql_type={sql}  (切分点=该批首条日志) ---",
               file=sys.stdout)
-        for raw in r["raws"]:
+        for raw in r.get("raws", []):
             print("   " + raw, file=sys.stdout)
 
 
@@ -249,7 +353,131 @@ def cut_batches_cells(entries, min_cluster=MIN_SET_CLUSTER):
     return [c for c in cells if any(not is_manage(e[2]) for e in c)]
 
 
-def cut_batches_b1(qlist, queries, sql_types):
+# ---- 格子 -> 结果 CSV 行 的对齐 ----
+# 只按"取末尾 N 格"对齐并不可靠：日志开头可能带预热/杂散格，结尾也可能多出
+# 一个残缺格(测试被中断/提前退出)，格子数不整除行数时整段会错位。
+# 这里用每个 profile 在日志里的**缓存标记签名**做滑动窗口匹配：
+#   off                -> (setAst=0, normalizedAST=0, reuse_result=0)
+#   query_off          -> (0, 0, 1)
+#   plan_cache/cast    -> (1, 0, 0)
+#   only_plan_cache/cast -> (0, 1, 0)
+#   query_plan_cache/cast-> (1, 0, 1)
+#   query_only_plan_*    -> (0, 1, 1)
+# 同分时取更靠后的窗口（日志里若含多轮运行，CSV 行对应最新一轮）。
+def _profile_expected_sig(prof):
+    """由 profile 规范名推出该批在日志里应出现的缓存标记签名。"""
+    q = prof.startswith("query_")
+    base = prof[len("query_"):] if q else prof
+    return (1 if base.startswith("plan_") else 0,
+            1 if base.startswith("only_plan_") else 0,
+            1 if q else 0)
+
+
+def _cell_actual_sig(cell):
+    """统计一个格子内 SELECT 实际出现的缓存标记签名。"""
+    has_set = has_norm = has_result = 0
+    for _ts, _qid, rec in cell:
+        if not is_select(rec):
+            continue
+        st = rec["stages"]
+        if "setAst" in st or "setPlan" in st:
+            has_set = 1
+        if "normalizedAST" in st:
+            has_norm = 1
+        if "reuse query result" in st:
+            has_result = 1
+    return (has_set, has_norm, has_result)
+
+
+def _sig_match(a, b):
+    """签名匹配度：3 个布尔项中相同项的数量。"""
+    return sum(1 for x, y in zip(a, b) if x == y)
+
+
+def _csv_ts_us(value):
+    """把结果 CSV 的 ``YYYY-MM-DD HH:MM:SS`` 转成与 line_ts_us 同量纲的整数微秒。"""
+    m = re.match(r"(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})",
+                 (value or "").strip())
+    if not m:
+        return None
+    y, mo, d, hh, mm, ss = (int(x) for x in m.groups())
+    return (((y * 10000 + mo * 100 + d) * 86400000000) +
+            ((hh * 3600 + mm * 60 + ss) * 1000000))
+
+
+def find_rotated_logs(log_path, limit=3):
+    """返回同目录下最近的若干轮转日志(新->旧)，用于活动日志不足以对齐时补读。"""
+    import glob
+    files = [p for p in glob.glob(log_path + ".*")
+             if os.path.isfile(p) and p.endswith(".gz")]
+    files.sort(key=os.path.getmtime, reverse=True)
+    return files[:max(0, limit)]
+
+
+def align_cells_to_labels(cells, labels):
+    """把 SET 簇格子按"缓存标记签名 + CSV 时间戳"对齐到结果 CSV 行。
+
+    返回 ``(pairs, score, start, max_score, time_err_s)``。
+    主判据是签名匹配度；签名同分时用每行 CSV 时间戳与该格最后一查询时间的
+    平均偏差(秒)决胜，避免日志里残留多轮运行时选到旧一轮的窗口。
+    - 格子数 >= 行数：滑动窗口；
+    - 格子数 < 行数：日志被截断/滚动，在标签里寻找对应的连续子序列。
+    """
+    if not cells or not labels:
+        return [], 0, 0, 0, 0
+    exp = [_profile_expected_sig(lab["profile"]) for lab in labels]
+    # 每个格子的签名只算一次(格子里可能有十万级查询)，避免滑动窗口重复扫描。
+    cell_sigs = [_cell_actual_sig(c) for c in cells]
+
+    def _window_key(start, n):
+        """(签名匹配度, -平均时间偏差秒)；越大越好。"""
+        score = 0
+        err_sum = 0
+        err_n = 0
+        for i in range(n):
+            cell = cells[start + i]
+            score += _sig_match(cell_sigs[start + i], exp[i])
+            t = labels[i].get("ts_us")
+            if t is not None and cell:
+                diff = abs(cell[-1][0] - t) // 1000000
+                err_sum += min(diff, 86400)
+                err_n += 1
+        return score, (err_sum / err_n if err_n else 0.0)
+
+    if len(cells) >= len(labels):
+        best_key, best_start = None, 0
+        for s in range(len(cells) - len(labels) + 1):
+            key = _window_key(s, len(labels))
+            if best_key is None or key >= best_key:   # 同分取更靠后的窗口
+                best_key, best_start = key, s
+        score, time_err = best_key
+        window = cells[best_start:best_start + len(labels)]
+        pairs = [(lab, [qid for (_t, qid, _r) in c])
+                 for lab, c in zip(labels, window)]
+        return pairs, score, best_start, len(labels) * 3, time_err
+
+    m = len(cells)
+    best_key, best_start = None, 0
+    for s in range(len(labels) - m + 1):
+        # 截断场景下签名/时间都用标签窗口 s..s+m
+        score = sum(_sig_match(cell_sigs[i], exp[s + i]) for i in range(m))
+        err_sum, err_n = 0, 0
+        for i in range(m):
+            t = labels[s + i].get("ts_us")
+            if t is not None and cells[i]:
+                err_sum += min(abs(cells[i][-1][0] - t) // 1000000, 86400)
+                err_n += 1
+        key = (score, -(err_sum / err_n if err_n else 0.0))
+        if best_key is None or key > best_key:
+            best_key, best_start = key, s
+    score, neg_err = best_key
+    labs = labels[best_start:best_start + m]
+    pairs = [(lab, [qid for (_t, qid, _r) in c])
+             for lab, c in zip(labs, cells)]
+    return pairs, score, best_start, m * 3, -neg_err
+
+
+def cut_batches_b1(qlist, queries, sql_types, db="myscale"):
     """兜底切分（sh 每轮重放 SET、SET 簇不再是格边界时）：冷锚模板，
     用日志阶段锚点切出 len(sql_types)*6 个批次。
 
@@ -288,21 +516,23 @@ def cut_batches_b1(qlist, queries, sql_types):
     # 日志最开头可能存在测试前作废的干扰写缓存, 使 4 冷锚序列整体前移一个,
     # 导致各 profile 对号错位。这里滑动找出使"最多连续组严格匹配模板"的起点,
     # 丢弃 start 之前的干扰冷锚, 得到严格对齐的正式 colds。
-    template = (True, False, True, False)          # setAst, normalizedAST, ...
+    cold_profiles = DB_COLD_PROFILES.get(db, DB_COLD_PROFILES["myscale"])
+    per_type = len(cold_profiles)                  # 每个 sql_type 的冷锚数 (8)
+    template = tuple(p[1] for p in cold_profiles)  # setAst / normalizedAST 交替模式
     best = (0, 0)                                  # (最多匹配组数, 起点下标)
     for st_ in range(len(cold_xs)):
         rem = cold_xs[st_:]
-        groups = len(rem) // 4
+        groups = len(rem) // per_type
         if groups < 1:
             break
         matched = 0
         for k in range(groups):
-            if any(rem[k * 4 + j][1] != template[j] for j in range(4)):
+            if any(rem[k * per_type + j][1] != template[j] for j in range(per_type)):
                 break
             matched = k + 1
         if matched > best[0]:
             best = (matched, st_)
-    colds = cold_xs[best[1]: best[1] + best[0] * 4]
+    colds = cold_xs[best[1]: best[1] + best[0] * per_type]
 
     # ---- 基于查询特征的批首锚点 (不猜时间) ----
     # 只有 query_off / query_plan_cache / query_only_plan_cache 开了结果缓存,
@@ -328,60 +558,50 @@ def cut_batches_b1(qlist, queries, sql_types):
                                          "reuse ast", "reuse query plan",
                                          "reuse query result"))
 
-    n_groups = len(colds) // 4
+    n_groups = len(colds) // per_type
     plan = []                         # (ts, profile, sql_type)
     for g in range(n_groups):
-        g4 = colds[g * 4:(g + 1) * 4]
-        if len(g4) < 4:
+        g8 = colds[g * per_type:(g + 1) * per_type]
+        if len(g8) < per_type:
             continue
-        pc_ts, op_ts, qp_ts, qo_ts = (x[0] for x in g4)
+        anchors = [x[0] for x in g8]
         sql = sql_types[g] if g < len(sql_types) else f"sql_{g}"
 
-        # off 批首: off 紧随 plan_cache 之后, 是[pc_ts, op_ts)区间内唯一不含缓存
-        #    阶段(setAst/normalizedAST/reuse*)的普通 SELECT 组, 取该区间第一条
-        #    普通查询为起点。plan_cache 冷锚(pc_ts, setAst) 锁定测试起点, 其
-        #    reuse ast 热查询留在 plan_cache 批, 不被划给 off, 亦无需猜时间。
-        off_head = pc_ts
-        j = bisect_left(starts, pc_ts)
-        while j < n and starts[j] < op_ts:
+        # off 批首: 第一个冷锚(plan_cache)与第二个冷锚之间唯一的普通 SELECT 组。
+        off_head = anchors[0]
+        j = bisect_left(starts, anchors[0])
+        while j < n and starts[j] < anchors[1]:
             if _plain_select(entries[j][2]):
                 off_head = entries[j][0]
                 break
             j += 1
 
-        # query_off 批首 = 窗口 [op, qp) 内第一条 "reuse query result"。
-        #    只有 query_off/query_plan_cache/query_only_plan_cache 开结果缓存,
-        #    而 qp 之前只有 query_off, 故第一条 reuse query result 即 query_off
-        #    的结果命中段起点; 再从该处回溯纳入 query_off 的前导结果未命中/SET。
-        #    回溯只跨越"无计划缓存标记"的查询(SET 与普通 miss), 一遇到
-        #    only_plan_cache 的 reuse query plan/normalizedAST 即停，故不会被
-        #    only_plan_cache 区域里的杂散 manage 查询骗到。
+        # query_off 批首 = 第 5 个冷锚(query_plan_cache)与第 6 个冷锚之间
+        # 第一条 "reuse query result"; 再从该处回溯纳入前导结果未命中/SET。
         first_reuse = -1
-        j = bisect_left(starts, op_ts)
-        while j < n and starts[j] < qp_ts:
+        j = bisect_left(starts, anchors[4])
+        while j < n and starts[j] < anchors[5]:
             if "reuse query result" in entries[j][2]["stages"]:
                 first_reuse = j
                 break
             j += 1
         if first_reuse < 0:
-            qoff_head = (op_ts + qp_ts) / 2.0   # 兜底: 取窗口中点
+            qoff_head = (anchors[4] + anchors[5]) / 2.0   # 兜底: 取窗口中点
         else:
             k = first_reuse
-            while k - 1 >= 0 and starts[k - 1] > op_ts:
+            while k - 1 >= 0 and starts[k - 1] > anchors[4]:
                 rprev = entries[k - 1][2]
                 if _has_plan_reuse_or_cold(rprev):
-                    break                    # 已是 only_plan_cache 的复用计划查询
+                    break
                 if "reuse query result" in rprev["stages"]:
                     break
                 k -= 1
             qoff_head = entries[k][0]
 
-        plan.append((pc_ts, "plan_cache", sql))
         plan.append((off_head, "off", sql))
-        plan.append((op_ts, "only_plan_cache", sql))
         plan.append((qoff_head, "query_off", sql))
-        plan.append((qp_ts, "query_plan_cache", sql))
-        plan.append((qo_ts, "query_only_plan_cache", sql))
+        for idx, (prof, _is_set_ast) in enumerate(cold_profiles):
+            plan.append((anchors[idx], prof, sql))
 
     # 按时间排序 = 脚本循环顺序(sql_type 外层、profile 内层)。
     plan.sort(key=lambda x: x[0])
@@ -462,7 +682,8 @@ def load_result_rows(db, csv_path):
                 qps = 0.0
         out.append({"profile": prof, "sql_type": sql, "rps": qps,
                     "concurrency": row.get("concurrency", "") or row.get("parallel", ""),
-                    "row_count": row.get("row_count", "")})
+                    "row_count": row.get("row_count", ""),
+                    "ts_us": _csv_ts_us(row.get("timestamp"))})
     return out
 
 
@@ -593,12 +814,384 @@ def _render(rows, header):
     return "\n".join(lines)
 
 
+def parse_new_log(log_paths):
+    """解析新版"一行一条 SQL"的 executeQuery 耗时日志。
+
+    新格式在阶段前带一段 SQL 文本：``executeQuery: SQL=SELECT DIS;build ast:...;``。
+    这里先剥掉 ``SQL=...;`` 前缀并据此区分 SET / SELECT, 再解析各阶段耗时。
+
+    返回 ``(records, has_multi)``：
+      records   OrderedDict[qid] = {"ts_us", "sql", "kind"(set/select), "stages"}
+      has_multi 是否存在分号分隔阶段的行（用于区分新旧格式）。
+    旧日志没有 ``SQL=`` 前缀时按 SELECT 处理，保持兼容。
+    """
+    if isinstance(log_paths, str):
+        log_paths = [log_paths]
+    records = OrderedDict()
+    has_multi = False
+    pending_ann = {}   # qid -> us; 近似最近邻日志可能出现在 executeQuery 行之前
+    for path in log_paths:
+        if not os.path.exists(path):
+            continue
+        for line in _iter_log_lines(path):
+            m = NEW_EXEC_RE.match(line)
+            if not m:
+                continue
+            msg = m.group(11)
+            if m.group(10) != "executeQuery":
+                # 非 executeQuery 行: 目前只关心近似最近邻耗时日志点。
+                ann = ANN_RE.search(msg)
+                if ann:
+                    qid = m.group(9)
+                    us = float(ann.group(1))
+                    rec = records.get(qid)
+                    if rec is not None:
+                        rec["stages"][_intern(ANN_STAGE)] = us
+                    else:
+                        pending_ann[qid] = us
+                continue
+            sql_text = ""
+            if msg.startswith("SQL="):
+                idx = msg.find(";")
+                if idx >= 0:
+                    sql_text = msg[4:idx].strip()
+                    msg = msg[idx + 1:]
+                else:
+                    sql_text = msg[4:].strip()
+                    msg = ""
+            else:
+                # 新版 CK 等构建不带 "SQL=" 前缀, 直接把截断的 SQL 片段写在最前面:
+                #   executeQuery: SET param_;build ast:72us;...
+                #   executeQuery: SELECT id,;build ast:162us;...
+                # 第一段若不是 "阶段:xxus" 而是 SQL 关键字开头, 就当作 SQL 文本剥掉。
+                idx = msg.find(";")
+                if idx > 0:
+                    head = msg[:idx].strip()
+                    if head and not NEW_PAIR_RE.match(head) and \
+                            head.upper().startswith(SQL_KEYWORDS):
+                        sql_text = head
+                        msg = msg[idx + 1:]
+            sql_upper = sql_text.upper()
+            if sql_upper.startswith("SET "):
+                kind = "set"
+            else:
+                # SELECT 以及旧格式(无 SQL 前缀) 都归入 select
+                kind = "select"
+            pairs = NEW_PAIR_RE.findall(msg)
+            if not pairs and not sql_text:
+                continue
+            # 旧格式一行只有一个 "阶段:值us"，不会出现分号分隔；新版一行内必然
+            # 用 ';' 串联多个阶段 (即使某条只有 1 个阶段也以 ';' 结尾)。
+            if ";" in msg:
+                has_multi = True
+            qid = m.group(9)
+            rec = records.get(qid)
+            if rec is None:
+                rec = records[qid] = {"ts_us": line_ts_us(m.groups()[:7]),
+                                      "sql": sql_text, "kind": kind, "stages": {}}
+            for name, us in pairs:
+                rec["stages"][_intern(name.strip())] = float(us)
+    # executeQuery 行后到时补挂近似最近邻阶段 (ANN 行通常先于 executeQuery 出现)。
+    for qid, us in pending_ann.items():
+        rec = records.get(qid)
+        if rec is not None:
+            rec["stages"][_intern(ANN_STAGE)] = us
+    return records, has_multi
+
+
+# SELECT 的判定标记: 计划未命中 -> build query plan; 计划命中 -> reuse query plan;
+# 结果缓存命中/查询树命中 -> reuse query result / reuse query tree。
+# prepare 里的 SET param_* 只做 build ast/query tree + execute, 不会出现这些阶段。
+PLAN_STAGES = ("before build query plan", "build query plan", "reuse query plan",
+               "reuse query result", "reuse query tree")
+
+
+def classify_without_sql(records, plan_mode):
+    """日志没有 SQL 文本时, 用阶段特征把 SET 与 SELECT 分开。
+
+    MS 新版本的日志会带 ``SQL=...`` 前缀, 可以直接按文本分类; CK 等构建只
+    输出阶段, 无法从文本区分。prepare 模式下 SET 和 SELECT 严格 1:1 交替执行,
+    且两者的阶段集合有明确差异: SET 没有计划阶段, SELECT 一定有
+    build/reuse query plan 之一。因此对"无 SQL 文本"的记录按该特征归类,
+    避免把 SET 和 SELECT 的耗时混在一起做平均。
+
+    只在 plan_mode=prepare 时生效; raw 模式全是 SELECT, 不做改动。
+    """
+    if plan_mode != "prepare":
+        return
+    for rec in records.values():
+        if rec.get("sql"):
+            continue
+        if not any(s in rec["stages"] for s in PLAN_STAGES):
+            rec["kind"] = "set"
+
+
+def summarize_new(records):
+    """按 SET / SELECT 两类分别汇总。
+
+    返回 ``(counts, stages)``：
+      counts = {"set": n_set, "select": n_select}
+      stages[name] = [set_n, set_sum_us, select_n, select_sum_us]
+
+    某个阶段在一类命令里没出现时, 该类贡献按 0 计, 因此该类加权平均 =
+    sum_us / 该类命令总数; 输出值 = SET 加权平均 + SELECT 加权平均。
+    """
+    counts = {"set": 0, "select": 0}
+    stages = OrderedDict()
+    for rec in records.values():
+        kind = rec.get("kind", "select")
+        counts[kind] = counts.get(kind, 0) + 1
+        for name, us in rec["stages"].items():
+            e = stages.get(name)
+            if e is None:
+                e = stages[name] = [0, 0.0, 0, 0.0]
+            if kind == "set":
+                e[0] += 1
+                e[1] += us
+            else:
+                e[2] += 1
+                e[3] += us
+    return counts, stages
+
+
+def _stage_total_ms(entry, set_n, select_n):
+    """一个阶段的总耗时(ms) = SET 加权平均 + SELECT 加权平均。"""
+    _, set_sum, _, select_sum = entry
+    total_us = 0.0
+    if set_n:
+        total_us += set_sum / set_n
+    if select_n:
+        total_us += select_sum / select_n
+    return total_us / 1000.0
+
+
+def _stage_col(name):
+    """阶段名转 CSV 列名: 空格/符号换成下划线，避免表头出现空白。"""
+    key = re.sub(r"[^0-9A-Za-z_]+", "_", name.strip()).strip("_")
+    return key or "stage"
+
+
+def run_new_report(db, args, records, log_path):
+    """新版一行式日志的输出: 写两张 CSV（每段一行 + 每阶段一行）。
+
+    SET / SELECT 分开计数; 每个阶段的值 = SET 加权平均 + SELECT 加权平均(ms)。
+    """
+    classify_without_sql(records, args.plan_mode or "")
+    counts, stages = summarize_new(records)
+    set_n, select_n = counts["set"], counts["select"]
+    total = set_n + select_n
+    stage_items = list(stages.items())
+
+    meta = [db, args.cache_level or "not_recorded", args.table or "",
+            args.sql_type or "", args.plan_mode or "", set_n, select_n, total]
+    meta_cols = ["engine", "cache_level", "table_name", "sql_type", "plan_mode",
+                 "set_queries", "select_queries", "total_queries"]
+
+    out_path = args.out or os.path.join(RESULTS_DIR, f"{db}-log-analysis.csv")
+    out_dir = os.path.dirname(os.path.abspath(out_path))
+    os.makedirs(out_dir, exist_ok=True)
+    stem, ext = os.path.splitext(out_path)
+    detail_path = f"{stem}.stages{ext or '.csv'}"
+
+    # 主表: 每段一行, 每个阶段一列 (SET 加权平均 + SELECT 加权平均)
+    header = list(meta_cols)
+    for name, _ in stage_items:
+        header.append(f"{_stage_col(name)}_weighted_ms")
+    row = list(meta)
+    for name, entry in stage_items:
+        row.append(round(_stage_total_ms(entry, set_n, select_n), 6))
+
+    with open(out_path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        w.writerow([str(x) for x in row])
+
+    # 明细表: 每阶段一行, 给出 SET / SELECT 各自的加权平均与合计
+    detail_header = ["engine", "cache_level", "table_name", "sql_type", "plan_mode",
+                     "stage", "set_queries", "select_queries",
+                     "set_weighted_us", "select_weighted_us", "weighted_avg_us"]
+    detail_rows = []
+    for name, (set_c, set_sum, sel_c, sel_sum) in stage_items:
+        set_w = (set_sum / set_n) if set_n else 0.0
+        sel_w = (sel_sum / select_n) if select_n else 0.0
+        detail_rows.append([
+            db, args.cache_level or "not_recorded", args.table or "",
+            args.sql_type or "", args.plan_mode or "", name,
+            set_n, select_n, round(set_w, 3), round(sel_w, 3),
+            round(set_w + sel_w, 3),
+        ])
+    with open(detail_path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(detail_header)
+        for r in detail_rows:
+            w.writerow([str(x) for x in r])
+
+    print(f"log: {log_path}", file=sys.stderr)
+    print(f"  + 新版一行式日志: SET={set_n}, SELECT={select_n}, {len(stage_items)} 个阶段",
+          file=sys.stderr)
+    if abs(set_n - select_n) > 1:
+        print("  + (warn) SET 与 SELECT 数量不一致, 请检查 prepare 文件或统计窗口",
+              file=sys.stderr)
+    print("\n" + _render([row], header), file=sys.stdout)
+    print(f"\n[OK] 主表: {out_path}", file=sys.stderr)
+    print(f"[OK] 明细: {detail_path}", file=sys.stderr)
+    return 0
+
+
+def _write_csv(path, header, rows):
+    """写 CSV：字段统一转字符串；调用方保证建好目录。"""
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(header)
+        for r in rows:
+            w.writerow([str(x) for x in r])
+
+
+def _read_manifest(path):
+    """读取 myscale-benchmark.sh 写的 manifest.tsv。
+
+    每行: 表名<TAB>sql_type<TAB>plan_mode<TAB>row_count<TAB>切片路径[<TAB>并发]。
+    并发是后加的第 6 列, 旧 manifest 没有该列时按空串处理。
+    同一组多轮会重复登记同一路径, 这里按 5 元组去重。
+    """
+    entries = []
+    seen = set()
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 5:
+                continue
+            table, sql_type, plan_mode, count, slice_path = parts[:5]
+            concurrency = parts[5] if len(parts) > 5 else ""
+            if not slice_path:
+                continue
+            key = (table, sql_type, plan_mode, count, slice_path)
+            if key in seen:
+                continue
+            seen.add(key)
+            entries.append({"table": table, "sql_type": sql_type,
+                            "plan_mode": plan_mode, "row_count": count,
+                            "concurrency": concurrency, "path": slice_path})
+    return entries
+
+
+def run_manifest_report(db, args):
+    """按 manifest 汇总: 每张表只写两个 CSV (单次汇总 + 详情汇总)。
+
+    * 单次汇总 (<engine>-<cache_level>-<表>-log-analysis.csv):
+        每个切片一行, 列为元数据 + 各阶段的出现次数/加权平均 ms;
+    * 详情汇总 (...-log-analysis.stages.csv):
+        每个切片 × 每个阶段一行, 含 count/weight/sum_us/avg_us/weighted_avg_us。
+    切片由 myscale-benchmark.sh 按 (表, sql_type, plan_mode, row_count, concurrency)
+    生成, 因此同一张表的多个形态/模式/条数/并发会合并到同一个文件里, 不再每个组合
+    一对文件。
+    """
+    entries = _read_manifest(args.manifest)
+    if not entries:
+        print(f"未从 manifest 读到任何切片: {args.manifest}", file=sys.stderr)
+        return 1
+
+    out_dir = args.out_dir or RESULTS_DIR
+    os.makedirs(out_dir, exist_ok=True)
+    cache_level = args.cache_level or "not_recorded"
+
+    segments = []
+    for e in entries:
+        if not os.path.exists(e["path"]):
+            print(f"  (skip) 切片不存在: {e['path']}", file=sys.stderr)
+            continue
+        records, _ = parse_new_log(e["path"])
+        if not records:
+            print(f"  (skip) 切片里没有新版 executeQuery 记录: {e['path']}", file=sys.stderr)
+            continue
+        classify_without_sql(records, e.get("plan_mode", ""))
+        counts, stages = summarize_new(records)
+        segments.append({**e, "set": counts["set"], "select": counts["select"],
+                         "stages": stages})
+    if not segments:
+        print("没有可分析的有效切片", file=sys.stderr)
+        return 1
+
+    # 按表分组; 表内按 sql_type/plan_mode/row_count 排序, 输出稳定
+    by_table = OrderedDict()
+    for s in segments:
+        by_table.setdefault(s["table"], []).append(s)
+
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    for table, segs in by_table.items():
+        # 并发在最外层, 输出也按 并发 -> sql_type -> plan_mode -> 条数 排序
+        segs.sort(key=lambda x: (int(x["concurrency"]) if str(x["concurrency"]).isdigit() else -1,
+                                 x["sql_type"], x["plan_mode"],
+                                 int(x["row_count"]) if str(x["row_count"]).isdigit() else 0,
+                                 x["path"]))
+        # 阶段列取并集 (首次出现顺序), 保证同一文件内所有行共用一套表头
+        stage_names = []
+        seen_stage = set()
+        for s in segs:
+            for name in s["stages"]:
+                if name not in seen_stage:
+                    seen_stage.add(name)
+                    stage_names.append(name)
+
+        main_header = ["engine", "cache_level", "table_name", "sql_type", "plan_mode",
+                       "row_count", "concurrency", "set_queries", "select_queries",
+                       "total_queries"]
+        for name in stage_names:
+            main_header.append(f"{_stage_col(name)}_weighted_ms")
+        main_header.append("timestamp")
+
+        detail_header = ["engine", "cache_level", "table_name", "sql_type", "plan_mode",
+                         "row_count", "concurrency", "stage", "set_queries", "select_queries",
+                         "set_weighted_us", "select_weighted_us", "weighted_avg_us"]
+
+        main_rows, detail_rows = [], []
+        for s in segs:
+            set_n, select_n = s["set"], s["select"]
+            total = set_n + select_n
+            row = [db, cache_level, table, s["sql_type"], s["plan_mode"],
+                   s["row_count"], s["concurrency"], set_n, select_n, total]
+            for name in stage_names:
+                entry = s["stages"].get(name, [0, 0.0, 0, 0.0])
+                row.append(round(_stage_total_ms(entry, set_n, select_n), 6))
+            row.append(ts)
+            main_rows.append(row)
+            for name, (set_c, set_sum, sel_c, sel_sum) in s["stages"].items():
+                set_w = (set_sum / set_n) if set_n else 0.0
+                sel_w = (sel_sum / select_n) if select_n else 0.0
+                detail_rows.append([
+                    db, cache_level, table, s["sql_type"], s["plan_mode"],
+                    s["row_count"], s["concurrency"], name, set_n, select_n,
+                    round(set_w, 3), round(sel_w, 3), round(set_w + sel_w, 3),
+                ])
+            if set_n and select_n and abs(set_n - select_n) > 1:
+                print(f"  (warn) {table}/{s['sql_type']}/{s['plan_mode']}: "
+                      f"SET={set_n} != SELECT={select_n}", file=sys.stderr)
+
+        main_path = os.path.join(out_dir, f"{db}-{cache_level}-{table}-log-analysis.csv")
+        detail_path = f"{os.path.splitext(main_path)[0]}.stages.csv"
+        _write_csv(main_path, main_header, main_rows)
+        _write_csv(detail_path, detail_header, detail_rows)
+        print(f"[OK] {table}: {len(segs)} 段 -> {main_path} + {detail_path}", file=sys.stderr)
+
+    return 0
+
+
 def run_db(db, args):
     """对单个数据库跑完整流程：选日志/结果 CSV → 切批 → 交叉校验 → 写输出。
 
     ``args.csv`` 未给出时自动挑选该数据库最新的结果文件；日志与 CSV 的
     批次必须一一对应，因此切批数量默认取 CSV 行数。
     """
+    # manifest 模式: 一次汇总该表全部切片, 每张表只输出"单次汇总 + 详情汇总"两个 CSV。
+    if getattr(args, "manifest", None):
+        return run_manifest_report(db, args)
+
+    # 先探测新版"一行一条 SQL"格式; 命中则走简化路径 (不需要 CSV 切批对齐)。
+    log_path = args.log or DB_LOG_PATH[db]
+    new_records, has_multi = parse_new_log([log_path])
+    if has_multi:
+        return run_new_report(db, args, new_records, log_path)
+
     # 默认取该数据库"最新"结果文件(未显式指定 --csv 时)。
     if args.csv:
         csv_path = os.path.abspath(args.csv)
@@ -623,48 +1216,46 @@ def run_db(db, args):
         RESULTS_DIR, f"{engine}-{table_name}-log-analysis.csv")
 
     print(f"log: {log_path}", file=sys.stderr)
-    queries = parse_log(log_path)
+    queries = parse_log(log_path, keep_raw=args.print_splits)
     print(f"  + 解析到 {len(queries)} 条查询执行", file=sys.stderr)
-    qlist = sorted(queries.keys(), key=lambda q: (queries[q]["ts_us"], id(q)))
+    qlist = sorted(queries.keys(), key=lambda q: queries[q]["ts_us"])
 
-    # 首选 SET 簇切分: 结果 CSV 行序 = 执行顺序, 用末尾 N 行标签对齐日志末尾
-    # N 个格子; 每表只预热一次的预热格子与旧表遗留格子都在前方, 被"取末尾"自然
-    # 丢弃。并行/多 searcher 可能把一个格子切成 k 个连续格子(各会话各发一簇
-    # SET), 按 k=len//N 归并(k<=4); 格子数远超行数(sh 每轮重放 SET)则回退冷锚模板。
+    # 首选 SET 簇切分: 结果 CSV 行序 = 执行顺序。格子与 CSV 行**按缓存标记签名
+    # 做滑动窗口匹配**，而不是简单取"末尾 N 格"——日志开头可能有预热/杂散格，
+    # 结尾也可能多出一个被中断的残缺格，直接取末尾会让整段错位。
     labels = result_rows[-exp:] if result_rows else []
     batches = []
     cells = cut_batches_cells(sorted_entries(qlist, queries))
-    if labels and len(cells) < len(labels) and len(cells) >= 2:
-        # 日志已滚动: 只保留了最近一段。预热格(每表一次)也在段首时, 它不是结果
-        # 行, 先剥掉(查询量远超其余格子的中位数数倍), 剩余格子与 CSV 末尾行对齐。
-        counts = [sum(1 for e in c if not is_manage(e[2])) for c in cells]
-        med = sorted(counts)[len(counts) // 2]
-        for i, n in enumerate(counts):
-            if n >= 3 * max(med, 1):
-                print(f"  + 日志已滚动, 剥离预热格 #{i} (SELECT {n} 条, "
-                      f"其余格子中位数 {med})", file=sys.stderr)
-                cells = cells[:i] + cells[i + 1:]
-                break
-    if labels and cells and len(cells) >= len(labels):
-        k = len(cells) // len(labels)
-        if k <= 4:
-            tail = cells[len(cells) - len(labels) * k:]
-            for i, lab in enumerate(labels):
-                qids = [qid for c in tail[i * k:(i + 1) * k]
-                        for (_ts, qid, _rec) in c]
-                batches.append((lab["profile"], lab["sql_type"], qids))
-            print(f"  + SET 簇切分: 共 {len(cells)} 格, 每批归并 {k} 格, "
-                  f"切出 {len(batches)} 个批次 (与结果 CSV 行对齐)", file=sys.stderr)
-    elif labels and cells and len(cells) >= 2:
-        # 滚动后只剩末尾若干格: 与 CSV 末尾同数量行对齐(首格可能被截断)。
-        labs = labels[len(labels) - len(cells):]
-        for c, lab in zip(cells, labs):
-            batches.append((lab["profile"], lab["sql_type"],
-                            [qid for (_ts, qid, _rec) in c]))
-        print(f"  + SET 簇切分(日志已滚动): 末尾 {len(cells)} 格与 CSV 末尾 "
-              f"{len(cells)} 行对齐, 切出 {len(batches)} 个批次", file=sys.stderr)
+
+    # 日志滚动/被截断导致格子数不足时，补读最近的轮转日志再对齐。
+    # 补读后可能同时存在"上一轮完整运行"和"本轮部分运行"，由签名+时间戳共同判别。
+    if labels and len(cells) < len(labels) and args.rotated > 0:
+        extra = find_rotated_logs(log_path, args.rotated)
+        if extra:
+            print(f"  + 活动日志只有 {len(cells)} 格 (< {len(labels)} 批), "
+                  f"补读 {len(extra)} 个轮转日志: "
+                  f"{', '.join(os.path.basename(p) for p in extra)}", file=sys.stderr)
+            parse_log(list(reversed(extra)), keep_raw=args.print_splits, into=queries)
+            print(f"  + 补读后共 {len(queries)} 条查询执行", file=sys.stderr)
+            qlist = sorted(queries.keys(), key=lambda q: queries[q]["ts_us"])
+            cells = cut_batches_cells(sorted_entries(qlist, queries))
+
+    if labels and cells:
+        pairs, score, start, max_score, time_err = align_cells_to_labels(cells, labels)
+        for lab, qids in pairs:
+            batches.append((lab["profile"], lab["sql_type"], qids))
+        skipped_head = start
+        skipped_tail = len(cells) - (start + len(pairs))
+        print(f"  + SET 簇切分: 共 {len(cells)} 格, 匹配窗口={start}.."
+              f"{start + len(pairs) - 1} (签名 {score}/{max_score}, "
+              f"与 CSV 时间戳平均偏差 {time_err:.0f}s), 跳过前导 "
+              f"{skipped_head} 格/尾部 {skipped_tail} 格, 切出 {len(batches)} 个批次",
+              file=sys.stderr)
+        if score < max_score * 0.6:
+            print(f"  + (warn) 批次签名匹配度偏低, 请用 --print-splits 核对切分点",
+                  file=sys.stderr)
     if not batches:
-        batches = cut_batches_b1(qlist, queries, SQL_TYPES)
+        batches = cut_batches_b1(qlist, queries, SQL_TYPES, db)
         print(f"  + 冷锚模板切分出 {len(batches)} 个批次 (期望 {exp})", file=sys.stderr)
     if len(batches) != exp:
         print(f"  + 注意: 实际批次 {len(batches)} 与期望 {exp} 不一致", file=sys.stderr)
@@ -674,8 +1265,9 @@ def run_db(db, args):
 
     header = ["#", "profile", "sql_type"] + \
              STAGE_COLS + ["select_n", "result_hit_n", "result_miss_n", "plan_miss_n"]
-    has_plan_cache = {"plan_cache", "only_plan_cache",
-                      "query_plan_cache", "query_only_plan_cache"}
+    has_plan_cache = {"plan_cache", "only_plan_cache", "plan_cast", "only_plan_cast",
+                      "query_plan_cache", "query_only_plan_cache",
+                      "query_plan_cast", "query_only_plan_cast"}
     rows = []
     for bi, (prof, sql, qids) in enumerate(batches):
         if bi >= exp:
@@ -718,9 +1310,20 @@ def main():
     ap.add_argument("--csv", default=None, help="结果 CSV(缺省=该数据库最新结果文件)")
     ap.add_argument("--out", default=None, help="输出 CSV(缺省=结果目录下 含表名 的文件名)")
     ap.add_argument("--batch", type=int, default=None,
-                    help="期望批次号数(缺省=结果 CSV 行数, 默认 30)")
+                    help="期望批次数(缺省=结果 CSV 行数; 由 run-benchmark-loop 传入本轮新增行数)")
+    ap.add_argument("--rotated", type=int, default=3,
+                    help="活动日志格子数不足时, 最多补读最近 N 个轮转日志(.gz); 默认 3, 0=不补读")
     ap.add_argument("--print-splits", action="store_true",
                     help="打印每个切分点批次头的完整原始日志行, 供人工核对锚点")
+    # 新版"一行一条 SQL"格式: 输出主表/明细表时写入这些元数据列
+    ap.add_argument("--cache-level", default="", help="当前缓存档位名 (写入输出 CSV)")
+    ap.add_argument("--table", default="", help="表名 (写入输出 CSV)")
+    ap.add_argument("--sql-type", default="", help="SQL 形态 (写入输出 CSV)")
+    ap.add_argument("--plan-mode", default="", help="raw / prepare (写入输出 CSV)")
+    ap.add_argument("--manifest", default=None,
+                    help="切片清单 tsv (表/形态/模式/条数/路径); 指定后按表汇总, 每表只写两个 CSV")
+    ap.add_argument("--out-dir", default=None,
+                    help="manifest 模式的输出目录 (缺省=results/csv)")
     args = ap.parse_args()
 
     dbs = ["myscale", "clickhouse"] if args.db == "both" else [args.db]

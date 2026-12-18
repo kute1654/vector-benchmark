@@ -43,10 +43,10 @@
 set -euo pipefail
 
 # ---- 配置 ----
-# clickhouse 可执行文件与 native 协议地址 (9000 端口)
-CLICKHOUSE="/home/ClickHouse/build/programs/clickhouse"
-HOST="127.0.0.1"
-PORT="9000"
+# clickhouse 可执行文件与 native 协议地址 (ClickHouse 9000 / MyScale 9100, 可被环境变量覆盖)
+CLICKHOUSE="${CLICKHOUSE:-/home/ClickHouse/build/programs/clickhouse}"
+HOST="${HOST:-127.0.0.1}"
+PORT="${PORT:-9000}"
 # ${1:-默认值}: 参数未提供或为空时取默认值
 TABLE="${1:-local_768d_test}"
 DISTANCE_FUNC="${2:-cosineDistance}"

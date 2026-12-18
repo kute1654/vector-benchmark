@@ -11,11 +11,14 @@
       "optimize": true,
       "index_type": "HNSWFLAT",
       "vector_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache": [0,1],
       "sql_type": [
         "normal",
         "cast",
         "cast_array",
-        "raw_bytes"
+        "raw_bytes",
+        "raw_bytes_x"
       ],
       "search_number": 1
     },
@@ -42,11 +45,14 @@
       "optimize": true,
       "index_type": "HNSWFLAT",
       "vector_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache": [0,1],
       "sql_type": [
         "normal",
         "cast",
         "cast_array",
-        "raw_bytes"
+        "raw_bytes",
+        "raw_bytes_x"
       ],
       "search_number": 1
     },
@@ -67,24 +73,24 @@
     "dataset": "laion-768-1m-ip",
     "upload_params": {
       "index_params": {
-        "ef_c": 200,
-        "m": 32
+        "ef_c": 100,
+        "m": 8
       },
       "optimize": true,
       "index_type": "HNSWFLAT",
-      "vector_query_plan_cache": [1,0,2],
+      "vector_query_plan_cache": [0,1,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache": [0],
       "sql_type": [
-        "normal",
         "cast",
-        "cast_array",
-        "raw_bytes"
+        "normal"
       ],
       "search_number": 1
     },
     "search_params": {
-      "parallel": [1],
+      "parallel": [16],
       "top": [10],
-      "test_duration": 1,
+      "test_duration": 10,
       "params": {
         "ef_s": [
           100
@@ -104,11 +110,14 @@
       "optimize": true,
       "index_type": "HNSWFLAT",
       "vector_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache": [0,1],
       "sql_type": [
         "normal",
         "cast",
         "cast_array",
-        "raw_bytes"
+        "raw_bytes",
+        "raw_bytes_x"
       ],
       "search_number": 1
     },
@@ -135,11 +144,14 @@
       "optimize": true,
       "index_type": "HNSWFLAT",
       "vector_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache": [0,1],
       "sql_type": [
         "normal",
         "cast",
         "cast_array",
-        "raw_bytes"
+        "raw_bytes",
+        "raw_bytes_x"
       ],
       "search_number": 1
     },
@@ -166,11 +178,14 @@
       "optimize": true,
       "index_type": "HNSWFLAT",
       "enable_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache":[0,1],
       "sql_type": [
         "normal",
         "cast",
         "cast_array",
-        "raw_bytes"
+        "raw_bytes",
+        "raw_bytes_x"
       ],
       "search_number": 1
     },
@@ -197,11 +212,14 @@
       "optimize": true,
       "index_type": "HNSWFLAT",
       "enable_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache":[0,1],
       "sql_type": [
         "normal",
         "cast",
         "cast_array",
-        "raw_bytes"
+        "raw_bytes",
+        "raw_bytes_x"
       ],
       "search_number": 1
     },
@@ -222,28 +240,29 @@
     "dataset": "laion-768-1m-ip",
     "upload_params": {
       "index_params": {
-        "ef_c": 200,
-        "m": 32
+        "ef_c": 100,
+        "m": 8
       },
       "optimize": true,
       "index_type": "HNSWFLAT",
-      "enable_query_plan_cache": [1,0,2],
+      "enable_query_plan_cache": [0,1,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache":[0],
       "sql_type": [
         "normal",
         "cast",
         "cast_array",
-        "raw_bytes"
+        "raw_bytes",
+        "raw_bytes_x"
       ],
       "search_number": 1
     },
     "search_params": {
-      "parallel": [1],
+      "parallel": [16],
       "top": [10],
-      "test_duration": 1,
+      "test_duration": 10,
       "params": {
-        "ef_s": [
-          100
-        ]
+        "ef_s": [100]
       }
     }
   },
@@ -259,11 +278,14 @@
       "optimize": true,
       "index_type": "HNSWFLAT",
       "enable_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache":[0,1],
       "sql_type": [
         "normal",
         "cast",
         "cast_array",
-        "raw_bytes"
+        "raw_bytes",
+        "raw_bytes_x"
       ],
       "search_number": 1
     },
@@ -290,11 +312,14 @@
       "optimize": true,
       "index_type": "HNSWFLAT",
       "enable_query_plan_cache": [1,0,2],
+      "enable_vector_rewrite": [0,1],
+      "use_query_cache":[0,1],
       "sql_type": [
         "normal",
         "cast",
         "cast_array",
-        "raw_bytes"
+        "raw_bytes",
+        "raw_bytes_x"
       ],
       "search_number": 1
     },

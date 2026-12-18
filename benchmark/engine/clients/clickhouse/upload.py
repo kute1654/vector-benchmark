@@ -20,6 +20,11 @@ from benchmark.cli_output import sql, stage, step, warn
 from engine.base_client import BaseUploader
 from engine.clients.clickhouse.config import *
 
+# vector_similarity 索引支持的量化类型（索引内部精度，不是列类型）。
+# bf16 是 ClickHouse 默认：内存约为 f32 的一半；要与 MyScale 的 f32 索引
+# 对齐时在 index_params 里显式配置 "quantization": "f32"。
+CX_QUANTIZATIONS = ("f64", "f32", "f16", "bf16", "i8", "b1")
+
 
 class ClickHouseUploader(BaseUploader):
     """ClickHouse 写入器；连接与参数挂在类属性上，供 worker 进程初始化。"""
@@ -179,8 +184,14 @@ class ClickHouseUploader(BaseUploader):
         m = index_params.get("m", 32)  # hnsw_max_connections_per_layer，默认 32
         ef_c = index_params.get("ef_c", 200)  # hnsw_candidate_list_size_for_construction，默认 200
 
-        # 量化类型（默认 bf16)
-        quantization = index_params.get("quantization", "bf16")
+        # 量化类型（index_params.quantization）: 直接决定索引内部的向量精度。
+        # 不配时为 bf16（ClickHouse 默认）；想与 MyScale 的 f32 索引对齐就配 f32。
+        quantization = str(index_params.get("quantization", "bf16")).strip().lower()
+        if quantization not in CX_QUANTIZATIONS:
+            raise RuntimeError(
+                "unsupported quantization %r for vector_similarity; supported: %s"
+                % (quantization, ", ".join(CX_QUANTIZATIONS)))
+        step(f"vector index quantization: {quantization}")
 
         if vector_size > 0:
             # 有向量维度信息，使用完整参数
@@ -281,6 +292,56 @@ class ClickHouseUploader(BaseUploader):
         # 注意：这里包含了等待 mutation 的时间，建索引耗时与 upload_time 分开统计。
         vector_index_build_time = time.perf_counter() - vector_index_begin_time
 
+        # 索引体积：vector_similarity 是 skip index，优先从
+        # system.data_skipping_indices 精确取该索引的压缩/解压字节数；该表查不到
+        # （或该构建未登记向量索引）时退回 system.parts 的 secondary_indices_* 汇总。
+        index_size, index_uncompressed, size_source = cls._read_vector_index_size()
+        if index_size < 0:
+            warn(f"read vector index size failed: {size_source}")
+        else:
+            step(f"vector index size: compressed={index_size} uncompressed={index_uncompressed} "
+                 f"bytes, source={size_source}")
+
         return {
             "vector_index_build_time": vector_index_build_time,
+            "vector_index_size_bytes": index_size,
+            "vector_index_size_uncompressed_bytes": index_uncompressed,
+            "vector_index_size_source": size_source,
         }
+
+    @classmethod
+    def _read_vector_index_size(cls):
+        """读取 ``vector_index`` 的体积，返回 ``(compressed, uncompressed, source)``。
+
+        两条路径，按可靠性依次尝试：
+          1. ``system.data_skipping_indices``：按索引名过滤，最精确；
+          2. ``system.parts.secondary_indices_compressed_bytes``：全表 skip index
+             汇总，仅在只建了一个向量索引时等价。
+        都失败（或全为 0）时 compressed 返回 -1，source 里带失败原因。
+        """
+        queries = (
+            ("system.data_skipping_indices",
+             "SELECT sum(data_compressed_bytes), sum(data_uncompressed_bytes) "
+             "FROM system.data_skipping_indices "
+             f"WHERE database = 'default' AND table = '{cls.table_name}' "
+             "AND name = 'vector_index'"),
+            ("system.parts.secondary_indices_compressed_bytes",
+             "SELECT sum(secondary_indices_compressed_bytes), "
+             "sum(secondary_indices_uncompressed_bytes) "
+             "FROM system.parts "
+             f"WHERE database = 'default' AND table = '{cls.table_name}' AND active"),
+        )
+        last_error = ""
+        for source, query in queries:
+            try:
+                rows = cls.query(query)
+            except Exception as exc:
+                last_error = f"{source}: {exc}"
+                continue
+            if not rows:
+                continue
+            compressed = int(rows[0][0] or 0)
+            uncompressed = int(rows[0][1] or 0)
+            if compressed > 0 or uncompressed > 0:
+                return compressed, uncompressed, source
+        return -1, -1, last_error or "both system tables returned 0 bytes"

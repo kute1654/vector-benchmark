@@ -163,17 +163,19 @@ def run_mean(row):
     return sum(vals) / len(vals) if vals else 0.0
 
 
-def load_ckms(fname, concurrency=DEFAULT_CONCURRENCY):
+def load_ckms(fname, concurrency=DEFAULT_CONCURRENCY, engine=None):
     """读 ClickHouse/MyScale CSV（只取指定并发的行），推导 SQL 类型、表、profile 及缓存口径。
     同一 (表, profile, sql_type) 组合可能有多行(多轮运行)：每行先取该轮 run_1..run_N 的
     均值，再对各轮均值取算术平均，每轮权重相同；不再用单行 qps_avg（那是固定 REPEAT 次、
     去极值的均值），也不再跨轮混池按样本数加权。返回的 rounds 为该组合的最大轮数。
     数据供 ck_qps_norc/rc.eps、ck_dim_qps.eps、ck_corr_256.eps 与默认 8 并发图使用。
+    engine 可选：显式指定列映射，供 *-results-r.csv 等文件名不等于 CK_SRC 的结果表使用。
     注意：不按 index_status 过滤（该列不可靠），直接取全部行，仅剔除无有效样本的行。"""
     rows = [r for r in csv_reader(fname) if r['concurrency'] == str(concurrency)]
     sql_types, tables, order = [], [], []
     recs, pflag, nrun = {}, {}, {}
-    col = ENG_COL['ClickHouse'] if fname == CK_SRC else ENG_COL['MyScale']
+    col = ENG_COL[engine] if engine else (
+        ENG_COL['ClickHouse'] if fname == CK_SRC else ENG_COL['MyScale'])
     for r in rows:
         vals = run_values(r)
         if not vals:
@@ -230,10 +232,10 @@ def cn_of(f):
     if f['rc']:
         return 'RC only'
     if f['only']:
-        return 'only plan cache'
+        return 'OPC'
     if f['plan']:
-        return 'full plan cache'
-    return 'no plan cache'
+        return 'PC'
+    return 'NC'
 
 
 # 统一配色：(是否用结果缓存[0/1], 缓存档位[0=无,1=缓存only,2=完整计划缓存,3=扩展]) -> 颜色

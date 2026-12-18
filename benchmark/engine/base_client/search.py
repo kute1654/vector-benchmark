@@ -458,6 +458,13 @@ class BaseSearcher:
             queries_pool_size = self._compute_total_queries_for_recall_only(
                 dataset_config, query_files, query_meta, queries_pool_size
             )
+            # 固定条数召回: search_params.recall_queries > 0 时只遍历查询文件里的
+            # 前 N 条 (h5 按行序, 确定性)。各缓存档位用同一批查询, 召回率才能
+            # 横向比较, 也便于复现。
+            recall_limit = int((self.search_params or {}).get("recall_queries", 0) or 0)
+            if recall_limit > 0:
+                computed = int(queries_pool_size or 0)
+                queries_pool_size = min(computed, recall_limit) if computed > 0 else recall_limit
             total_queries = int(queries_pool_size or 0)
             # 统计不到任何可评估的查询时返回全 0，避免下游除零。
             if total_queries <= 0:

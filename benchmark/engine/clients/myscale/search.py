@@ -451,28 +451,26 @@ class MyScaleSearcher(BaseSearcher):
         搜索阶段起不来——缺哪个就会在日志里看到对应的失败项。
         """
         # enable_query_plan_cache 为三值编码(来自 config enable_query_plan_cache):
-        # 0=缓存关, 1=启用计划缓存, 2=启用且仅缓存 QueryPlan(only_cache_query_plan=1)。
-        # 因 only_cache_query_plan=1 必须 enable_query_plan_cache=1, 有效组合由 2*2
+        # 0=缓存关, 1=启用计划缓存, 2=启用且仅缓存 QueryPlan(only_cache_query_tree=1)。
+        # 因 only_cache_query_tree=1 必须 enable_query_plan_cache=1, 有效组合由 2*2
         # 压缩为 [0,1,2] 三种。
         cache_mode_enc = _to_int((search_params or {}).get("enable_query_plan_cache", search_params.get("use_query_plan_cache", 0)), 0)
-        CAST_mode = _to_int((search_params or {}).get("query_plan_cache_enable_CAST", 0), 0)
+        rewrite_mode = _to_int((search_params or {}).get("enable_vector_rewrite", 0), 0)
         query_cache = _to_int((search_params or {}).get("use_query_cache", 0), 0)
-        # 三值编码解码: cache_mode=1 iff enc>=1; only_cache_query_plan=1 iff enc>=2。
+        # 三值编码解码: cache_mode=1 iff enc>=1; only_cache_query_tree=1 iff enc>=2。
         # 兼容外部直接传入独立 vector_only_cache_query_plan 的场景。
         cache_mode = 1 if cache_mode_enc >= 1 else 0
-        only_cache_query_plan = (1 if cache_mode_enc >= 2
-                                 else _to_int((search_params or {}).get("vector_only_cache_query_plan", 0), 0))
-        # if cache_mode > 1:
-        #     query_cache = 1
-        #     cache_mode = cache_mode - 2
+        only_cache_query_tree = (1 if cache_mode_enc >= 2
+                                 else _to_int((search_params or {}).get("only_cache_query_tree", 0), 0))
         if cache_mode == 0:
             only_vector = 0
         else:
             only_vector = _to_int((search_params or {}).get("query_plan_cache_only_vector", 0), 0)
+            
         set_cache_sql = f"SET enable_query_plan_cache = {cache_mode}"
-        set_replace_sql = f"SET enable_cast_vector = {CAST_mode}"
+        set_replace_sql = f"SET enable_vector_rewrite = {rewrite_mode}"
         set_only_vector_sql = f"SET query_plan_cache_only_vector = {only_vector}"
-        set_only_cache_query_plan_sql = f"SET only_cache_query_plan = {only_cache_query_plan}"
+        set_only_cache_query_plan_sql = f"SET only_cache_query_tree = {only_cache_query_tree}"
         drop_query_cache_sql = "SYSTEM DROP QUERY CACHE"
         drop_query_plan_cache_sql = "SYSTEM DROP QUERY PLAN CACHE"
         set_query_cache_sql = f"SET use_query_cache = {query_cache}"

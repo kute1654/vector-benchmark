@@ -17,9 +17,10 @@
 #     clickhouse -> /home/ClickHouse/build/programs/clickhouse-server \
 #                     --config-file /etc/clickhouse-server/config.xml (端口 9000/8123)
 #     myscale    -> /home/clickhouse/build/programs/clickhouse-server \
-#                     --config-file /etc/myscale-server/config.xml (端口 9000/8123)
-#   注意: ClickHouse 与 MyScale 是同一份代码、同一组端口(9000/8123/9009), 二者
-#   互斥; 启动前会先停掉对方并等待端口释放, 再启动目标服务端并等待端口就绪。
+#                     --config-file /etc/myscale-server/config.xml (端口 9100/8223)
+#   注意: ClickHouse 与 MyScale 使用彼此独立的端口(CK 9000/8123/9009/9181/9234,
+#   MS 9100/8223/9209/9281/9334), 因此可以同时运行; 启动某一边时不再停掉另一边。
+#   但两者内存占用都很大(各自的向量缓存按可用内存比例分配), 同时跑时注意 OOM。
 #   ClickHouse 由 clickhouse-watchdog 拉起 server, 停止时按 config 路径整组终止
 #   (先 TERM 后必要时 KILL), 避免 watchdog 把 server 重新拉起来。
 #   用 --no-server 可跳过服务端管理(假定已由外部启动)。
@@ -61,7 +62,8 @@ CK_BIN="${CK_BIN:-/home/ClickHouse/build/programs/clickhouse-server}"
 CK_CONF="${CK_CONF:-/etc/clickhouse-server/config.xml}"
 MS_BIN="${MS_BIN:-/home/clickhouse/build/programs/clickhouse-server}"
 MS_CONF="${MS_CONF:-/etc/myscale-server/config.xml}"
-CH_PORT="${CH_PORT:-9000}"                  # CK 与 MS 共用; 8123 亦复用
+CK_PORT="${CK_PORT:-${CH_PORT:-9000}}"      # ClickHouse native 端口(兼容旧的 CH_PORT)
+MS_PORT="${MS_PORT:-9100}"                  # MyScale native 端口(独立, 见 /etc/myscale-server/config.xml)
 CK_STDOUT="${CK_STDOUT:-/var/log/clickhouse-server/stdout.log}"
 MS_STDOUT="${MS_STDOUT:-/var/log/myscale-server/stdout.log}"
 START_TIMEOUT="${START_TIMEOUT:-180}"       # 服务端启动后等待端口就绪的秒数
@@ -81,7 +83,7 @@ usage() {
 
 环境变量: RUNS/RUNPY/PYTHON/EXTRA_ARGS 可覆盖默认值; EXTRA_ARGS 原样透传给 run.py。
 服务端路径/端口/超时: PG_CTL/PG_DATA/PG_PORT/CK_BIN/CK_CONF/MS_BIN/MS_CONF/
-CH_PORT/CK_STDOUT/MS_STDOUT/START_TIMEOUT/STOP_TIMEOUT 均可覆盖。
+CK_PORT/MS_PORT/CK_STDOUT/MS_STDOUT/START_TIMEOUT/STOP_TIMEOUT 均可覆盖。
 EOF
     exit "${1:-0}"
 }
@@ -126,8 +128,8 @@ wait_port_open() {
 }
 
 # 等服务端彻底停止: 进程全部消失 且 端口释放。
-# 只等 9000 不够: Keeper 的 9181/raft 9234 会比 tcp/http 端口晚释放, 若此时
-# 立刻启动另一个(CK/MS 共用这组端口)会报 "Address already in use on port 9234"。
+# 只等 native 端口不够: Keeper 的 9181/raft 9234(CK) 或 9281/9334(MS) 会比 tcp/http
+# 端口晚释放, 若此时立刻重启同一实例会报 "Address already in use on port 9234/9334"。
 wait_ch_stopped() {
     local conf=$1 port=$2 timeout=$3 i=0
     while [ "$i" -lt "$timeout" ]; do
@@ -158,7 +160,7 @@ start_pg() {
 ch_pids() { pgrep -f -- "--config-file $1" 2>/dev/null || true; }
 
 # 是否已在提供服务: 以端口监听为准(端口未开即视为未就绪, 交由调用方处理)
-ch_running() { port_open "${1:-$CH_PORT}"; }
+ch_running() { port_open "$1"; }
 
 stop_ch_like() {
     local name=$1 conf=$2 port=$3 pids
@@ -193,7 +195,7 @@ start_ch_like() {
     echo "  $name 端口 $port 已就绪"
 }
 
-# 确保指定类型的服务端在运行; ClickHouse 与 MyScale 互斥(同一组端口), 先停对方
+# 确保指定类型的服务端在运行; CK/MS 端口独立, 互不影响, 不会停掉对方
 ensure_server() {
     case "$1" in
         pgvector)
@@ -204,28 +206,26 @@ ensure_server() {
             fi
             ;;
         clickhouse)
-            stop_ch_like myscale "$MS_CONF" "$CH_PORT"
-            if ch_running "$CH_PORT"; then
-                echo "  ClickHouse 已在运行 (端口 $CH_PORT)"
+            if ch_running "$CK_PORT"; then
+                echo "  ClickHouse 已在运行 (端口 $CK_PORT)"
             else
                 # 端口未开但仍有残留进程(启动卡住/上次异常退出) -> 先清干净再启动
                 if [ -n "$(ch_pids "$CK_CONF")" ]; then
                     echo "  (warn) 发现 ClickHouse 残留进程但端口未就绪, 先停止"
-                    stop_ch_like clickhouse "$CK_CONF" "$CH_PORT"
+                    stop_ch_like clickhouse "$CK_CONF" "$CK_PORT"
                 fi
-                start_ch_like clickhouse "$CK_BIN" "$CK_CONF" "$CH_PORT" "$CK_STDOUT" || return 1
+                start_ch_like clickhouse "$CK_BIN" "$CK_CONF" "$CK_PORT" "$CK_STDOUT" || return 1
             fi
             ;;
         myscale)
-            stop_ch_like clickhouse "$CK_CONF" "$CH_PORT"
-            if ch_running "$CH_PORT"; then
-                echo "  MyScale 已在运行 (端口 $CH_PORT)"
+            if ch_running "$MS_PORT"; then
+                echo "  MyScale 已在运行 (端口 $MS_PORT)"
             else
                 if [ -n "$(ch_pids "$MS_CONF")" ]; then
                     echo "  (warn) 发现 MyScale 残留进程但端口未就绪, 先停止"
-                    stop_ch_like myscale "$MS_CONF" "$CH_PORT"
+                    stop_ch_like myscale "$MS_CONF" "$MS_PORT"
                 fi
-                start_ch_like myscale "$MS_BIN" "$MS_CONF" "$CH_PORT" "$MS_STDOUT" || return 1
+                start_ch_like myscale "$MS_BIN" "$MS_CONF" "$MS_PORT" "$MS_STDOUT" || return 1
             fi
             ;;
         *)
@@ -241,7 +241,7 @@ START_ALL=$(date +%s)
 echo ">>> 编排开始: 类型=[${ENGINE_TYPES[*]}] 后缀=[${SUFFIXES[*]}] 每引擎 ${RUNS} 轮"
 
 for t in "${ENGINE_TYPES[@]}"; do
-    # 每个类型开始前准备服务端 (CK/MS 同端口, 会自动停掉对方)
+    # 每个类型开始前准备服务端 (CK/MS 端口独立, 互不影响, 不会停掉对方)
     if [ "$MANAGE_SERVER" -eq 1 ]; then
         echo ""
         echo "===== 服务端准备: $t ====="
@@ -251,6 +251,13 @@ for t in "${ENGINE_TYPES[@]}"; do
             continue
         fi
     fi
+    # 客户端端口与该类型服务端保持一致(EXTRA_ARGS 里的 --port 会覆盖它)
+    case "$t" in
+        clickhouse) run_port=$CK_PORT ;;
+        myscale)    run_port=$MS_PORT ;;
+        pgvector)   run_port=$PG_PORT ;;
+        *)          run_port="" ;;
+    esac
     for s in "${SUFFIXES[@]}"; do
         engine="${t}-${s}"
         echo ""
@@ -261,7 +268,7 @@ for t in "${ENGINE_TYPES[@]}"; do
             echo "----- 第 $i/$RUNS 轮 | $engine -----"
             # EXTRA_ARGS 需按空格拆分成多个参数, 故不加引号
             # shellcheck disable=SC2086
-            if "$PYTHON" "$RUNPY" --engine-type "$t" --engines "$engine" --skip-upload $EXTRA_ARGS; then
+            if "$PYTHON" "$RUNPY" --engine-type "$t" --engines "$engine" --skip-upload ${run_port:+--port $run_port} $EXTRA_ARGS; then
                 echo "  实验运行完成"
                 OKS=$((OKS+1))
             else

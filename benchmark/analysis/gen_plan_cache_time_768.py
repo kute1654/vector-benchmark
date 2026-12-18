@@ -1,23 +1,31 @@
 # -*- coding: utf-8 -*-
-"""768 维查询计划缓存耗时对比图：四个数据库放在同一张图中。
+"""768 维查询计划缓存耗时对比图。
 
-每个数据库一个子图，横轴为 4 种 sql_type，组内每根柱对应一种缓存档位
-（CK/MyScale 3 档，pgvector/PolarDB 4 档）。柱内按阶段堆叠并归一化为 100%
-（段内标注占比），柱顶标注该档位每次查询的总耗时（ms/query），柱底短横条
-用缓存档位颜色标识；既体现耗时占比，也体现总耗时，风格与
-gen_step_time_report.py 的占比图一致。
+默认只绘制 MyScale 的两张图（只取 768 维数据集；横轴按 sql_type 分组，组内每根柱
+=一个缓存档位，柱内按阶段堆叠为 100%，阶段里包含 rewrite_sql 的开销占比，
+柱顶标注 ms/query）：
+  myscale_plan_cache_time_off_plan.eps   off / plan_cache 两档
+  myscale_plan_cache_time_cast.eps       plan_cache / plan_cast / only_plan_cache /
+                                         only_plan_cast 四档
+数据源：results/csv/myscale-Benchmark_768_1m-log-analysis-1000.csv（缺失时回退
+results/bak/）；每个档位只保留其缓存路径实际发生的阶段（见 MY_PROFILE_STEPS），
+total 按可见段重算。
 
-数据源（results/csv/，缺失时回退 results/bak/）：
-  clickhouse-*768*-log-analysis-1000.csv        ClickHouse（3 档 profile）
-  myscale-*768*-log-analysis-1000.csv           MyScale（3 档 profile）
-  pgvector_log_analysis-*768*-1000.csv          pgvector（cache=0/1/2/3）
-  polardb_log_analysis-*768*.csv                PolarDB（cache=0/1/2/3）
-缺少某个数据库的分析 CSV 时，该子图显示占位说明而不影响其它库。
+--four-db 时生成原来的四库合一图（四个数据库各一个子图，横轴为 4 种 sql_type）：
+  ClickHouse / MyScale / pgvector(n=1000) / pgvector(n=1)，默认输出
+  results/charts/plan_cache_time_768_4db.eps。缺某个库的 CSV 时该子图显示占位说明。
+  数据源（results/csv/，缺失时回退 results/bak/）：
+    clickhouse-*768*-log-analysis-1000.csv        ClickHouse（3 档 profile）
+    myscale-*768*-log-analysis-1000.csv           MyScale（3 档 profile）
+    pgvector_log_analysis-*768*-1000.csv          pgvector（cache=0/1/2/3）
+    polardb_log_analysis-*768*.csv                PolarDB（cache=0/1/2/3）
 
 用法：
-  python gen_plan_cache_time_768.py
+  python gen_plan_cache_time_768.py                  # 只画 MyScale 两张图
+  python gen_plan_cache_time_768.py --four-db        # 四库合一 768 维对比图
   python gen_plan_cache_time_768.py --sql-types "normal cast raw_bytes"
-  python gen_plan_cache_time_768.py --out results/charts/xxx.eps
+  python gen_plan_cache_time_768.py --four-db --out results/charts/xxx.eps
+  python gen_plan_cache_time_768.py --no-title       # 不画图内标题/面板名，便于外部排版
 """
 
 import argparse
@@ -37,7 +45,35 @@ except ImportError:          # 支持 python -m benchmark.gen_plan_cache_time_76
     from benchmark import gen_step_time_report as gst
 
 DIM_KEY = '768'
+DIM_TABLE = 'Benchmark_768_1m'      # 默认两张图用的 768 维数据集
 OUT_NAME = 'plan_cache_time_768_4db.eps'
+
+# ---------------- MyScale 两张默认图 ----------------
+# 图1 只比较 off / plan_cache；图2 对比 4 个 plan·cast 档位
+MY_PROFILES_OFF_PLAN = ['ck_off', 'ck_plan_cache']
+MY_PROFILES_CAST = ['ck_plan_cache', 'ck_only_plan_cache', 'ck_only_plan_cast']
+MY_STEPS = gst.STEPS12 + ['rewrite_sql']   # 12 个阶段之外再带上 rewrite_sql 的开销
+# 横轴(缓存档位)的显示名
+MY_LABELS = {'ck_off': 'NC', 'ck_plan_cache': 'PC',
+             'ck_plan_cast': 'PCR', 'ck_only_plan_cache': 'OPC',
+             'ck_only_plan_cast': 'OPCR'}
+
+# 各档位的缓存路径阶段白名单(自底向上)；沿用原有"只保留该路径实际发生的阶段、
+# total 按可见段重算"的口径，plan_cast/only_plan_cast 只是在同一路径上多了 rewrite_sql。
+MY_PROFILE_STEPS = {
+    'ck_off': ['build_ast', 'check_qp', 'prep_plan', 'build_plan', 'pipe', 'after_pipe'],
+    'ck_plan_cache': ['reuse_ast', 'reuse_plan', 'pipe', 'after_pipe'],
+    'ck_plan_cast': ['reuse_ast', 'reuse_plan', 'pipe', 'after_pipe'],
+    'ck_only_plan_cache': ['rewrite_sql', 'build_ast', 'check_qp', 'reuse_plan',
+                           'pipe', 'after_pipe'],
+    'ck_only_plan_cast': ['rewrite_sql', 'build_ast', 'check_qp', 'reuse_plan',
+                          'pipe', 'after_pipe'],
+}
+# 两张图各自的统一堆叠顺序(自底向上)：兼容该图内所有档位的阶段集合
+OFF_PLAN_STEPS = ['build_ast', 'check_qp', 'prep_plan', 'build_plan',
+                  'reuse_ast', 'reuse_plan', 'pipe', 'after_pipe']
+CAST_STEPS = ['rewrite_sql', 'build_ast', 'check_qp', 'reuse_ast', 'reuse_plan',
+              'pipe', 'after_pipe']
 
 # PG 计划缓存档阶段：按"自底向上"语义顺序定义。
 # 原始列里 parse/analyze/plan/eval/gcp/exec 六段，但 analyze 与 eval、plan 与 gcp
@@ -121,22 +157,24 @@ MS_PROFILE_STEPS = {
 }
 
 
-def filter_ck_profiles(series, profile_steps=None):
+def filter_ck_profiles(series, profile_steps=None, all_steps=None):
     """按档位白名单（默认 ``CK_PROFILE_STEPS``，MyScale 传 ``MS_PROFILE_STEPS``）把各缓存档
     不可见阶段清零，并按可见段重算 total。
 
     这样既保证堆叠柱 100% 的分母与分子完全同源，柱顶总耗时也等于柱内所有可见段之和。
     ck_off 不命中任何缓存，阶段清单与原始六段一致，total 不变。
+    all_steps: 参与清零/重算的阶段全集（默认原有 9 段；含 rewrite_sql 的图需显式传入）。
     """
-    steps = profile_steps or CK_PROFILE_STEPS
+    steps_map = profile_steps or CK_PROFILE_STEPS
+    all_steps = all_steps or gst.CK_CACHE_STEPS
     for cache, by_sql in series.items():
-        allowed = set(steps.get(cache, gst.CK_CACHE_STEPS))
+        allowed = set(steps_map.get(cache, all_steps))
         for st, row in by_sql.items():
             vals = row['values']
-            for s in gst.CK_CACHE_STEPS:
+            for s in all_steps:
                 if s not in allowed:
                     vals[s] = 0.0
-            row['total'] = round(sum(vals.get(s, 0.0) for s in gst.CK_CACHE_STEPS), 6)
+            row['total'] = round(sum(vals.get(s, 0.0) for s in all_steps), 6)
 
 
 def _norm_header(key):
@@ -179,14 +217,15 @@ def choose_types(series, preferred, wanted):
     return gst.types_in_all(types, series)
 
 
-def draw_panel(ax, panel, show_ylabel):
-    """画一个数据库面板（无面板级标题、无面板级图例，统一在 figure 级放）。"""
+def draw_panel(ax, panel, show_ylabel, show_title=True):
+    """画一个数据库面板；show_title=False 时省略面板名，保留坐标轴与图例。"""
     series = panel['series']
     types = panel['types']
     if not series or not types:
         ax.set_axis_off()
-        ax.text(0.5, 0.55, panel['name'], transform=ax.transAxes, ha='center',
-                va='center', fontsize=12, color=gst.INK, fontweight='bold')
+        if show_title:
+            ax.text(0.5, 0.55, panel['name'], transform=ax.transAxes, ha='center',
+                    va='center', fontsize=12, color=gst.INK, fontweight='bold')
         ax.text(0.5, 0.44, panel['note'], transform=ax.transAxes, ha='center',
                 va='center', fontsize=9, color=gst.MUTED, wrap=True)
         return
@@ -239,7 +278,7 @@ def draw_panel(ax, panel, show_ylabel):
     ax.set_xticks(range(len(types)))
     ax.set_xticklabels(types, fontsize=15, color=gst.INK)
     if show_ylabel:
-        ax.set_ylabel('share of per-query time (%)', fontsize=14, color=gst.MUTED)
+        ax.set_ylabel('Phase latency proportion(%)', fontsize=14, color=gst.MUTED)
     ax.tick_params(axis='y', labelsize=13, colors=gst.MUTED)
     ax.grid(axis='y', color=gst.RULE, linewidth=0.7, zorder=0)
     ax.set_axisbelow(True)
@@ -249,9 +288,10 @@ def draw_panel(ax, panel, show_ylabel):
         ax.spines[sp].set_color(gst.RULE)
 
     # 面板名与阶段图例都放到 axes 外上方（紧贴），避免与柱顶耗时标注重叠
-    ax.text(0.0, 1.095, panel['name'], transform=ax.transAxes,
-            ha='left', va='bottom', fontsize=21, color=gst.INK,
-            fontweight='bold')
+    if show_title:
+        ax.text(0.0, 1.095, panel['name'], transform=ax.transAxes,
+                ha='left', va='bottom', fontsize=21, color=gst.INK,
+                fontweight='bold')
 
     def step_is_used(s):
         for c in caches:
@@ -277,6 +317,63 @@ def draw_panel(ax, panel, show_ylabel):
         ax.legend(handles=cache_handles, loc='upper center', bbox_to_anchor=(0.5, -0.18),
                   ncol=nc, fontsize=15, frameon=False, columnspacing=1.6,
                   handlelength=1.6, handleheight=1.4)   # 缓存图例保持原高度
+
+
+def load_myscale_768(wanted):
+    """只读 768 维数据集的 MyScale 分析 CSV, 返回 ({profile: {sql_type: row}}, types)。
+
+    每个 (profile, sql_type) 先做多轮平均(gst.load_ck_profiles_avg); rewrite_sql 作为
+    额外阶段一并读入。
+    """
+    name = gst.loop_csv('myscale', DIM_TABLE, gst.CK_ROW_COUNT)
+    path = gst.resolve_optional(name)
+    if not path:
+        raise SystemExit('[ERR] 未找到 MyScale 768 维分析 CSV: %s' % name)
+    series = gst.load_ck_profiles_avg(path, MY_STEPS)
+    found = []
+    for by_sql in series.values():
+        for st in by_sql:
+            if st not in found:
+                found.append(st)
+    return series, gst.ordered_sql_types(found, gst.CK_SQL_TYPES, wanted)
+
+
+def draw_myscale_profiles(series, types, profiles, steps, title, out_path, figw=13.0):
+    """MyScale 768 维单图: 横轴=sql_type, 组内每根柱=一个缓存档位, 柱内按阶段 100% 堆叠。
+
+    先按 MY_PROFILE_STEPS 白名单只保留该缓存路径实际发生的阶段(沿用原有口径, total 按
+    可见段重算), 再按 sql_type 分组绘制。rewrite_sql 只出现在 only_* 路径上。
+    """
+    profs = [p for p in profiles if p in series]
+    if not profs:
+        print('[warn] 无 %s 档位数据, 跳过: %s' % (profiles, out_path), file=sys.stderr)
+        return None
+    sub = {p: series[p] for p in profs}
+    filter_ck_profiles(sub, MY_PROFILE_STEPS, steps)
+    gst.draw_share(sub, types, steps, gst.STEP_COLOR12, gst.LIGHT12, {},
+                   title, out_path, figw=figw, dims=profs,
+                   bar_label_fn=lambda p: MY_LABELS.get(p, p),
+                   ylabel='Phase latency proportion (%)', title_loc='center',
+                   legend_right=True, legend_ncol=4)
+    print('[OK] 占比图: %s' % out_path)
+    return out_path
+
+
+def draw_myscale_charts(wanted):
+    """MyScale 768 维两张默认图: off/plan_cache 两档 + 4 个 plan·cast 档位。"""
+    series, types = load_myscale_768(wanted)
+    if not series or not types:
+        raise SystemExit('[ERR] MyScale 768 维分析 CSV 中没有可用的 sql_type')
+    made = []
+    made.append(draw_myscale_profiles(
+        series, types, MY_PROFILES_OFF_PLAN, OFF_PLAN_STEPS,
+        'MyScale 768d: Phase latency; top label = ms/query',
+        os.path.join(gst.CHART_DIR, 'myscale_plan_cache_time_off_plan.eps'), figw=11.4))
+    made.append(draw_myscale_profiles(
+        series, types, MY_PROFILES_CAST, CAST_STEPS,
+        'MyScale 768d: Phase latency; top label = ms/query',
+        os.path.join(gst.CHART_DIR, 'myscale_plan_cache_time_cast.eps'), figw=11.4))
+    return [p for p in made if p]
 
 
 def build_panels(wanted):
@@ -337,11 +434,16 @@ def build_panels(wanted):
 
 def parse_args():
     ap = argparse.ArgumentParser(
-        description='768 维：查询计划缓存开/关的阶段耗时占比与总耗时对比（四库合一图）')
+        description='768 维：查询计划缓存开/关的阶段耗时占比对比（默认只画 MyScale 两张图）')
     ap.add_argument('--sql-types', default='',
-                    help='要绘制的 sql_type 清单，空格/逗号分隔；默认各引擎内置 4 种形态')
+                    help='要绘制的 sql_type 清单，空格/逗号分隔；默认各引擎内置清单')
+    ap.add_argument('--four-db', action='store_true',
+                    help='生成四库合一的 768 维对比图（默认只画 MyScale 的两张图）')
     ap.add_argument('--out', default=os.path.join(gst.CHART_DIR, OUT_NAME),
-                    help='输出 EPS 路径（默认 results/charts/%s）' % OUT_NAME)
+                    help='四库合一图的输出 EPS 路径（默认 results/charts/%s）' % OUT_NAME)
+    ap.add_argument('--no-title', action='store_true',
+                    help='不输出图内标题：MyScale 单图标题、四库图总标题与各面板名；'
+                         '坐标轴标签和图例保留')
     args = ap.parse_args()
     args.sql_types = gst.split_sql_types(args.sql_types)
     return args
@@ -349,20 +451,26 @@ def parse_args():
 
 def main():
     args = parse_args()
+    gst.SUPPRESS_TITLES = args.no_title
+    if not gst.load_mpl():
+        raise SystemExit('[ERR] 生成图表需要 matplotlib')
+    if not args.four_db:
+        draw_myscale_charts(args.sql_types)
+        return
+
     panels = build_panels(args.sql_types)
     if not any(p['series'] for p in panels):
         raise SystemExit('[ERR] 没有任何数据库的 768 维分析 CSV，无法画图')
-    if not gst.load_mpl():
-        raise SystemExit('[ERR] 生成图表需要 matplotlib')
 
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     # 4×1 纵向排列：每个子图占满整行宽度（更宽更矮），便于看清柱内细节
     fig, axes = gst.plt.subplots(4, 1, figsize=(19.0, 23.0), dpi=170, sharex=False, sharey=True)
     for ax, panel in zip(axes, panels):
-        draw_panel(ax, panel, show_ylabel=True)
-    fig.suptitle('768-dim per-query time: query plan cache OFF vs ON '
-                 '(four databases × four SQL types)', fontsize=20, color=gst.INK,
-                 y=0.99)
+        draw_panel(ax, panel, show_ylabel=True, show_title=not args.no_title)
+    if not args.no_title:
+        fig.suptitle('768-dim per-query time: query plan cache OFF vs ON '
+                     '(four databases × four SQL types)', fontsize=20, color=gst.INK,
+                     y=0.99)
 
     fig.subplots_adjust(left=0.05, right=0.99, top=0.93, bottom=0.03,
                         hspace=0.45)   # top 留出空带：首行阶段图例/面板名与总标题分层，不再重叠

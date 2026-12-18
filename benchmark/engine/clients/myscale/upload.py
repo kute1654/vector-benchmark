@@ -30,6 +30,55 @@ from engine.base_client import BaseUploader
 from engine.clients.myscale.config import *
 
 
+def _read_vector_index_size(cls):
+    """读 MyScale 向量索引的占用，返回 ``(size_bytes, source)``。
+
+    为什么只认 ``system.vector_index_segments``：
+      * MyScale 的向量索引由 vector index segment 单独管理，不是 part 的
+        skip index（``secondary_indices_*`` 恒为 0，bytes_on_disk 与数据列
+        只差几十字节），part 体积无法反映索引大小；
+      * segment 上只有两个体积列：``disk_usage_bytes``（磁盘索引，内存索引恒 0）
+        与 ``memory_usage_bytes``（内存索引占用）。取两者中非 0 的较大者作为
+        "索引大小"，``source`` 标明实际用的是哪一列，方便核对口径；
+      * 注意 ``memory_usage_bytes`` 包含索引内保存的向量本体（1M×768 中约
+        3.07GB 是向量数据），换 m/ef_c 时看它的**差值**更能反映图结构开销。
+
+    失败时返回 ``(-1, 原因)``，调用方会把原因写进日志。
+    """
+    try:
+        desc = cls.query("describe table system.vector_index_segments")
+        columns = {str(row[0]) for row in desc}
+    except Exception as exc:  # noqa: BLE001
+        return -1, "读 system.vector_index_segments 结构失败: %s" % exc
+
+    candidates = [c for c in ("disk_usage_bytes", "memory_usage_bytes") if c in columns]
+    if not candidates:
+        return -1, "system.vector_index_segments 没有 disk/memory_usage_bytes 列"
+
+    filters = []
+    if "database" in columns:
+        filters.append("database='default'")
+    if "table" in columns:
+        filters.append("table='%s'" % cls.table_name)
+    where = (" where " + " and ".join(filters)) if filters else ""
+
+    try:
+        values = {}
+        for column in candidates:
+            rows = cls.query("select sum(%s) from system.vector_index_segments%s"
+                             % (column, where))
+            values[column] = int(rows[0][0] or 0) if rows else 0
+    except Exception as exc:  # noqa: BLE001
+        return -1, "读 vector_index_segments 体积失败: %s" % exc
+
+    # 取非 0 的最大值：内存索引只有 memory，磁盘索引只有 disk。
+    column, size = max(((c, v) for c, v in values.items() if v > 0),
+                       key=lambda item: item[1], default=("", -1))
+    if size < 0:
+        return -1, "vector_index_segments 体积为 0 (%s)" % values
+    return size, "system.vector_index_segments.%s" % column
+
+
 class MyScaleUploader(BaseUploader):
     """MyScale 写入器；连接与参数挂在类属性上，供 worker 进程内的 ``init_client`` 初始化。"""
 
@@ -332,7 +381,13 @@ class MyScaleUploader(BaseUploader):
         index_params = cls.upload_params.get("index_params") or {}
         param_items = [f"'metric_type={cls.distance}'"]
         for key, value in index_params.items():
-            if str(key).lower() == "metric_type":
+            key_lower = str(key).lower()
+            if key_lower == "metric_type":
+                continue
+            if key_lower == "quantization":
+                # quantization 在 MyScale 上是**建表时的向量列类型**
+                # （Array(Float32)/Array(BFloat16)，由 configure 阶段消费），
+                # 不是 ADD VECTOR INDEX 的参数，透传会让 DDL 报错。
                 continue
             param_items.append(f"'{key}={value}'")
         index_parameter_str = ",".join(param_items)
@@ -378,6 +433,20 @@ class MyScaleUploader(BaseUploader):
         # 不混入 upload_time。
         vector_index_build_time = time.perf_counter() - vector_index_begin_time
 
+        # 索引大小：只从 system.vector_index_segments 取 disk/memory 中非 0 的
+        # 较大者，source 列写明实际列名，便于区分"内存索引/磁盘索引"口径。
+        size_bytes, size_source = _read_vector_index_size(cls)
+        if size_bytes < 0:
+            # 索引刚 Built 时偶尔会撞上 segment 状态切换的瞬间，隔 2s 再试一次
+            time.sleep(2.0)
+            size_bytes, size_source = _read_vector_index_size(cls)
+        if size_bytes < 0:
+            step(f"read vector index size failed: {size_source}")
+        else:
+            step(f"vector index size: {size_bytes} bytes ({size_source})")
+
         return {
             "vector_index_build_time": vector_index_build_time,
+            "vector_index_size_bytes": size_bytes,
+            "vector_index_size_source": size_source,
         }

@@ -9,6 +9,9 @@
    再调用 ``client.run_experiment()`` 依次执行
    CONFIGURE（建表）→ UPLOAD（写入/建索引）→ post_upload → SEARCH（压测）
    → DONE，结果由各客户端写入 ``results/`` 下的 CSV/JSON；
+   表名未在 ``connection_params`` 显式指定时，默认按"数据集规模 + 索引类型/参数"
+   生成（如 ``Benchmark_768_1m_hnswflat_ef_c200_m32``）：换 ``ef_c``/``m`` 就是
+   另一张表，便于对比不同索引的召回率 / QPS / 构建时间 / 索引体积；
 4. 支持 ``--skip-upload`` / ``--skip-search`` / ``--recall-only`` 等裁剪阶段。
 
 路径约定：脚本自身定位 ``benchmark/`` 与项目根目录并加入 ``sys.path``，
@@ -215,8 +218,8 @@ def run(
             conn["port"] = port
         elif not conn.get("port"):
             # 默认端口：polardb 5433（避免与本机 PostgreSQL 5432 冲突），
-            # pgvector 5432；其余（ClickHouse/MyScale 兼容服务）统一 9000。
-            conn["port"] = {"polardb": 5433, "pgvector": 5432}.get(configured_engine, 9000)
+            # pgvector 5432；MyScale 使用独立端口 9100；其余 ClickHouse 兼容服务 9000。
+            conn["port"] = {"polardb": 5433, "pgvector": 5432, "myscale": 9100}.get(configured_engine, 9000)
         engine_config["connection_params"] = {
             **conn,
         }
@@ -231,6 +234,16 @@ def run(
 
         # 构建客户端 -> 准备数据（必要时下载/解压）-> 执行完整实验流程。
         client = ClientFactory(effective_host).build_client(engine_config, dataset_name, dataset_config)
+        # 自动表名里带上了索引类型/参数（如 Benchmark_768_1m_hnswflat_ef_c200_m32），
+        # 这里显式打出来：换一套 ef_c/m 就是另一张表，日志里能直接对上"哪张表用了
+        # 哪套索引"，后面对比召回率/QPS/构建时间/索引体积时不会串行。
+        resolved_conn = (client.uploader.connection_params or {})
+        step(
+            f"table={resolved_conn.get('table', '')} "
+            f"index_type={client.index_create_parameter.get('index_type') or '-'} "
+            f"index_params={client.index_create_parameter.get('index_params') or {}}"
+            f"{' (skip-upload)' if skip_upload else ''}"
+        )
         dataset = Dataset(dataset_config)
         dataset.download()
         try:

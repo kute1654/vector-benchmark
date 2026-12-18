@@ -14,6 +14,7 @@
 
 from abc import ABC
 from itertools import product
+import re
 from typing import List, Dict, Any, Iterable
 
 from engine.base_client.client import (
@@ -42,8 +43,60 @@ def _format_count(count: int) -> str:
     return str(count)
 
 
-def generate_table_name(dataset_config: dict) -> str:
-    """根据数据集配置生成默认表名，便于在库里一眼分辨规模与用途。
+def _sanitize_name_token(value) -> str:
+    """把索引类型/参数值压成可放进表名的片段（小写、只留字母数字下划线）。"""
+    text = str(value).strip().lower()
+    text = re.sub(r"[^a-z0-9_]+", "", text)
+    text = re.sub(r"_+", "_", text).strip("_")
+    return text
+
+
+def index_name_suffix(upload_params: dict | None, engine: str | None = None) -> str:
+    """由索引配置生成表名后缀，例如 ``hnswflat_ef_c200_m32_quantizationbf16``。
+
+    为什么需要：``upload_params.index_params``（ef_c / m / quantization 等）决定
+    索引的召回率、构建时间与索引体积，但它们原先不体现在表名里 —— 同一数据集换
+    一套索引参数会落到同一张表上（CONFIGURE 阶段直接 DROP 重建），既不能并存，
+    也无法把多次实验的结果区分开。把索引类型与参数写进表名后，每套索引都是独立
+    表，可以并行保留并分别压测。
+
+    规则：
+      * ``index_type`` 先写（如 hnswflat / mstg）；
+      * ``index_params`` 按 key 排序逐个写 ``key+value``（跳过 metric_type，
+        它由数据集的 distance 自动注入）；
+      * ``quantization`` 只有 clickhouse（索引内量化 bf16/f32/f16/f64/i8/b1）和
+        myscale（向量列类型 Float32/BFloat16）会消费；其它引擎不支持，表名里也
+        不体现，避免"名字写 bf16、实际建的是 f32"这种错位；
+      * ``mstg_disk_mode`` 若显式配置也带上（内存/磁盘索引形态不同）；
+      * ``upload_params["table_name_include_index"] = false`` 可退回旧命名。
+    没有索引配置（纯文本检索）时返回空串。
+    """
+    upload_params = upload_params or {}
+    if upload_params.get("table_name_include_index", True) is False:
+        return ""
+    engine_lower = (engine or "").strip().lower()
+    index_type = _sanitize_name_token(upload_params.get("index_type") or "")
+    index_params = upload_params.get("index_params") or {}
+    parts = [index_type] if index_type else []
+    if isinstance(index_params, dict):
+        for key in sorted(index_params):
+            key_lower = str(key).lower()
+            if key_lower == "metric_type":
+                continue
+            if key_lower == "quantization" and engine_lower not in ("clickhouse", "myscale"):
+                continue
+            value = _sanitize_name_token(index_params[key])
+            token = "%s%s" % (_sanitize_name_token(key), value)
+            if token:
+                parts.append(token)
+    if "mstg_disk_mode" in upload_params:
+        parts.append("disk%s" % _sanitize_name_token(upload_params["mstg_disk_mode"]))
+    return "_".join(p for p in parts if p)
+
+
+def generate_table_name(dataset_config: dict, upload_params: dict | None = None,
+                        engine: str | None = None) -> str:
+    """根据数据集配置（+索引配置）生成默认表名，便于在库里一眼分辨规模与用途。
 
     规则按优先级：
 
@@ -52,6 +105,11 @@ def generate_table_name(dataset_config: dict) -> str:
     * 有向量维度且有数据量 → ``Benchmark_<维度>_<条数>``；
     * 只有维度 → ``Benchmark_<维度>``；
     * 都没有 → ``Benchmark``。
+
+    传入 ``upload_params`` 且其中配置了 ``index_type``/``index_params`` 时，
+    再追加索引后缀（见 :func:`index_name_suffix`），例如
+    ``Benchmark_768_1m_hnswflat_ef_c200_m32_quantizationbf16``：换索引参数或
+    量化类型即换表，便于对比不同索引的召回率 / QPS / 构建时间 / 索引体积。
 
     调用方（``build_client``）只在 connection_params 未显式给 ``table`` 时
     使用这个默认值。
@@ -70,12 +128,15 @@ def generate_table_name(dataset_config: dict) -> str:
         # 纯文本/混合检索的数据量记在 corpus_count 上，向量检索记在 vector_count。
         effective_count = vector_count if vector_count > 0 else corpus_count
         count_str = _format_count(effective_count)
-        return f"Benchmark_{vector_size}_{count_str}"
+        base = f"Benchmark_{vector_size}_{count_str}"
+    elif vector_size > 0:
+        base = f"Benchmark_{vector_size}"
+    else:
+        base = "Benchmark"
 
-    if vector_size > 0:
-        return f"Benchmark_{vector_size}"
-
-    return "Benchmark"
+    # 索引参数进表名: 换 ef_c/m/quantization/索引类型 就是另一张表。
+    suffix = index_name_suffix(upload_params, engine)
+    return f"{base}_{suffix}" if suffix else base
 
 # ---- 可选引擎的延迟导入 ----
 # Import ClickHouse clients
@@ -462,9 +523,10 @@ class ClientFactory(ABC):
 
         connection_params = experiment.get("connection_params", {}) or {}
         if "table" not in connection_params:
-            # 用户没指定表名时按数据集规模生成默认名，保证不同 experiment
-            # 不会意外写到同一张表里。
-            connection_params["table"] = generate_table_name(dataset_config)
+            # 用户没指定表名时按 "数据集规模 + 索引类型/参数" 生成默认名:
+            # 不同 experiment（尤其不同 ef_c/m 的索引）不会互相覆盖。
+            connection_params["table"] = generate_table_name(
+                dataset_config, experiment.get("upload_params", {}), engine_type)
             experiment["connection_params"] = connection_params
 
         if engine_type not in {"pgvector", "polardb", "clickhouse", "myscale"}:

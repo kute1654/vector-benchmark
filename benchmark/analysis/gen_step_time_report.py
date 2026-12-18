@@ -2,26 +2,39 @@
 """
 向量数据库耗时分析：读 run-benchmark-loop.sh 产出的 log-analysis CSV -> 生成阶段耗时占比图。
 
-默认只输出第一组图（不使用查询计划缓存，阶段只取核心耗时；sql_type 只画内置清单）：
-  clickhouse_share_off.eps       ClickHouse 5 张表 × 默认 sql_type，profile=ck_off;
-                                 阶段 build_ast/check_qp/prep_plan/build_plan/pipe/after_pipe
-  myscale_share_off.eps          MyScale   同上，profile=off（口径同 ck_off）
+默认图（CK/MyScale 每个库两张，按是否使用查询结果缓存分轴）：
+  clickhouse_share_norc.eps      ClickHouse 5 个数据集 × 5 个缓存档
+                                 (off/plan_cache/only_plan_cache/plan_cast/only_plan_cast)，
+                                 不使用结果缓存
+  clickhouse_share_rc.eps        ClickHouse 同上，使用结果缓存（query_*/result_* 档位）
+  myscale_share_norc.eps         MyScale   同上（profile 名不同，口径相同）
+  myscale_share_rc.eps           MyScale   同上
+  CK/MS 两张图口径一致：横轴按数据集分组，组内每根柱=该结果缓存轴内的一个缓存档，
+  柱内按阶段堆叠并归一化为 100%，每根柱的阶段耗时取所绘 sql_type 的算术平均，
+  柱顶标注 ms/query
+  每个库另外还有三张（同样默认输出）：
+    <engine>_share_off.eps        原始阶段耗时（off 档：不使用计划缓存、不使用结果缓存），
+                                  横轴=sql_type，组内每根柱=一个数据集
+    <engine>_share_cache_768.eps  768 维数据集的计划缓存收益
+                                  （off/only_plan_cache/plan_cache，横轴=sql_type）
+    <engine>_share_cast_768.eps   768 维数据集的 cast 档阶段对比（新增）
+                                  （plan_cache/plan_cast/only_plan_cache/only_plan_cast，
+                                   阶段额外包含 rewrite_sql）
   pgvector_1000_share_off.eps    pgvector  5 张表 × 默认 sql_type，cache=0;
                                  阶段 parse/analyze/plan/exec
   pgvector_1_share_off.eps       pgvector  同上，1 条 SQL 的负载
 单表模式（-t/-n）对应：<engine>_share_off_<表名>-<条数>.eps / pgvector_share_off_<...>.eps
 
-第二组（仅 --cache-charts 时输出）：显示各计划缓存档位（阶段额外包含缓存相关耗时）
-  CK/MS 3 档: ck_off / ck_only_plan_cache / ck_plan_cache，阶段在 6 段基础上加
-  reuse_ast/reuse_plan/normalized_ast；全量模式按档出图
-  clickhouse_share_cache_<profile>.eps / myscale_share_cache_<profile>.eps
+第二组（仅 --cache-charts 时输出）：
+  CK/MS 全量模式只出 ck_off 一张（该档不经过缓存路径，图例只保留核心阶段）：
+  clickhouse_share_cache_ck_off.eps / myscale_share_cache_ck_off.eps
+  单表模式仍按 3 档并排（ck_off/only_plan_cache/plan_cache，阶段含 reuse_ast 等）：
+  <engine>_share_cache_<表名>-<条数>.eps
   pgvector 4 档: cache=0/1/2/3，阶段 parse/analyze/plan/exec/eval/gcp；
   全量模式按档出图 pgvector_{1000,1}_share_cache_{0,1,2,3}.eps；
-  单表模式在同一张图内并排显示 4 档：pgvector_share_cache_<表名>-<条数>.eps，
-  CK/MS 单表模式为 <engine>_share_cache_<表名>-<条数>.eps（并排 3 档）。
+  单表模式在同一张图内并排显示 4 档：pgvector_share_cache_<表名>-<条数>.eps。
 
-每张图：横轴按 sql_type 分组，组内每根柱对应一张表（全量模式）或一个缓存档
-（单表模式），柱内按阶段堆叠并归一化为 100%（段内标注占比），柱顶标注 ms/query。
+  （--cache-charts 的图横轴为 sql_type，组内每根柱对应一张表）
 
 数据源（results/csv/，缺失时回退 results/bak/；文件名与 run-benchmark-loop.sh 一致）：
   clickhouse-<表名>-log-analysis-1000.csv            CK（n=1 组合循环脚本跳过）
@@ -45,8 +58,9 @@
        加 --cache-charts 再输出 <engine>_share_cache_<表名>-<条数>.eps);
       无缓存档 profile (clickhouse=ck_off / myscale=off)
 可选: --pglog <路径> 指定日志; --runs all|N 指定合并的批次数; --no-chart 只出 CSV;
-      --sql-types "a b" 指定要画的 sql_type(空格/逗号分隔, 顺序即横轴顺序;
-      默认空=各引擎内置默认清单, CSV 中其余形态不画; 不存在的形态自动跳过)。
+      --no-title 不画图内标题; --sql-types "a b" 指定要画的 sql_type(空格/逗号分隔,
+      顺序即横轴顺序; 默认空=各引擎内置默认清单, CSV 中其余形态不画;
+      不存在的形态自动跳过)。
 """
 import argparse
 import csv
@@ -145,8 +159,12 @@ STEP_DISPLAY = {
 }
 PG_SQL_TYPES = ['text_literal', 'array_int_cast', 'array_real_cast']
 
-# MyScale profile 名 -> CK 口径名（本脚本只用无计划缓存那一档：off ≈ ck_off）
-MS_PMAP = {'off': 'ck_off', 'only_plan_cache': 'ck_only_plan_cache', 'plan_cache': 'ck_plan_cache'}
+# MyScale profile 名 -> CK 口径名（结果缓存档位统一成 result_ 前缀，便于两个库共用一份绘图逻辑）
+MS_PMAP = {'off': 'ck_off', 'only_plan_cache': 'ck_only_plan_cache', 'plan_cache': 'ck_plan_cache',
+           'only_plan_cast': 'ck_only_plan_cast', 'plan_cast': 'ck_plan_cast',
+           'query_off': 'result_off', 'query_only_plan_cache': 'result_only_plan_cache',
+           'query_plan_cache': 'result_plan_cache', 'query_only_plan_cast': 'result_only_plan_cast',
+           'query_plan_cast': 'result_plan_cast'}
 OFF_PROF = 'ck_off'                       # CK/MyScale 不使用查询计划缓存的 profile（折算公式全为 one）
 
 # CK/MyScale 12 个耗时步骤列；ck_off 形态下只有 CK_OFF_STEPS 六列参与折算
@@ -156,7 +174,8 @@ CK_OFF_STEPS = ['build_ast', 'check_qp', 'prep_plan', 'build_plan', 'pipe', 'aft
 STEP_COLOR12 = {'build_ast': '#4e79a7', 'check_qp': '#f28e2b', 'prep_plan': '#e15759',
                 'build_plan': '#76b7b2', 'pipe': '#f2f2f2', 'after_pipe': '#59a14f',
                 'reuse_ast': '#edc948', 'reuse_plan': '#b07aa1', 'reuse_result': '#ff9da7',
-                'set_ast': '#9c755f', 'set_plan': '#bab0ac', 'normalized_ast': '#86bcb6'}
+                'set_ast': '#9c755f', 'set_plan': '#bab0ac', 'normalized_ast': '#86bcb6',
+                'rewrite_sql': '#d37295'}
 LIGHT12 = {'build_plan', 'reuse_ast', 'reuse_result', 'set_plan', 'normalized_ast', 'after_pipe',
            'pipe'}
 
@@ -179,9 +198,32 @@ CK_CACHE_STEPS = ['build_ast', 'check_qp', 'prep_plan', 'build_plan', 'pipe', 'a
                   'reuse_ast', 'reuse_plan', 'normalized_ast']
 CK_CACHE_ORDER = ['ck_off', 'ck_only_plan_cache', 'ck_plan_cache']
 
+# 默认图的两条结果缓存口径轴: profile 名以 query_/result_ 开头 = 使用查询结果缓存;
+# 其余为不使用。顺序与 clickhouse-benchmark.sh 的 SETTINGS_GROUPS 一致。
+NORC_PROFILES = ['ck_off', 'ck_plan_cache', 'ck_only_plan_cache',
+                 'ck_plan_cast', 'ck_only_plan_cast']
+RC_PROFILES = ['result_off', 'result_plan_cache', 'result_only_plan_cache',
+               'result_plan_cast', 'result_only_plan_cast']
+# 默认图柱下方的短标签(5 根柱挤在一组里, 放全名会重叠)
+PROFILE_SHORT = {'ck_off': 'off', 'ck_plan_cache': 'plan', 'ck_only_plan_cache': 'only_plan',
+                 'ck_plan_cast': 'plan+cast', 'ck_only_plan_cast': 'only_plan+cast',
+                 'result_off': 'off', 'result_plan_cache': 'plan',
+                 'result_only_plan_cache': 'only_plan', 'result_plan_cast': 'plan+cast',
+                 'result_only_plan_cast': 'only_plan+cast'}
+
 # 第二组图的柱色: pg 按 cache 档位, CK/MS 按 profile 名
 CACHE_COLORS = {'0': '#9aa5b1', '1': '#8fb3e8', '2': '#f2a65e', '3': '#0ea5a4',
                 'ck_off': '#9aa5b1', 'ck_only_plan_cache': '#8fb3e8', 'ck_plan_cache': '#0ea5a4'}
+
+# 768 维数据集: 计划缓存收益图(off 为基准) 与 cast 档阶段对比图使用的 profile 清单
+PLAN_CACHE_TABLE = 'Benchmark_768_1m'
+CACHE_BENEFIT_PROFILES = ['ck_off', 'ck_only_plan_cache', 'ck_plan_cache']
+CAST_PROFILES = ['ck_plan_cache', 'ck_plan_cast', 'ck_only_plan_cache', 'ck_only_plan_cast']
+# cast 档对比图柱下方的短标签(4 根柱挤在一组里, 需比 PROFILE_SHORT 更短)
+CAST_SHORT = {'ck_plan_cache': 'plan', 'ck_plan_cast': 'plan+cast',
+              'ck_only_plan_cache': 'only_plan', 'ck_only_plan_cast': 'only+cast'}
+# cast 档对比图在计划缓存阶段之外再加上 rewrite_sql(仅 cast 且未走计划缓存规范化的档位有值)
+CK_CAST_STEPS = CK_CACHE_STEPS + ['rewrite_sql']
 
 # 5 个维度（组内柱）的颜色
 DIM_COLOR = {'128': '#9aa5b1', '256': '#8fb3e8', '768': '#2c5fc4', '960': '#f2a65e', '1536': '#0ea5a4'}
@@ -309,6 +351,38 @@ def load_ck_off_avg(path, prof):
     return load_ck_profiles_avg(path, CK_OFF_STEPS).get(prof, {})
 
 
+def profile_by_table(per_table, profiles, sql_types, steps):
+    """把 {表: {profile: {sql_type: row}}} 转成 {profile: {表: row}}。
+
+    每个 (profile, 表) 的阶段耗时取所绘 sql_type 的算术平均(该表缺某个 sql_type 时
+    跳过), total 仍为各阶段之和; 供"横轴=数据集、组内柱=缓存档"的默认图使用。
+    """
+    out = {}
+    for p in profiles:
+        by_tbl = {}
+        for tbl, data in per_table.items():
+            rows = [data[p][st] for st in sql_types if st in data.get(p, {})]
+            if not rows:
+                continue
+            vals = {s: round(sum(r['values'].get(s, 0.0) for r in rows) / len(rows), 6)
+                    for s in steps}
+            present = {s for s in steps if any(s in r['present'] for r in rows)}
+            by_tbl[tbl] = {'values': vals, 'total': round(sum(vals.values()), 6),
+                           'present': present, 'rounds': len(rows)}
+        if by_tbl:
+            out[p] = by_tbl
+    return out
+
+
+def axis_steps(by_prof):
+    """某条结果缓存轴实际出现的阶段(保持 STEPS12 顺序), 全为零的档位不画。"""
+    present = set()
+    for by_tbl in by_prof.values():
+        for row in by_tbl.values():
+            present |= row['present']
+    return [s for s in STEPS12 if s in present]
+
+
 def _pg_row(r):
     """把 pgvector 分析 CSV 的一行转成 {'values','total','present'}。
 
@@ -403,19 +477,32 @@ def _dim_num(name) -> str:
 
 
 def draw_share(by_dim, sql_types, steps, step_colors, light_set, dim_labels,
-               title, out_path, figw=11.4, dims=None, dim_colors=None):
-    """阶段耗时占比图（100% 堆叠）：横轴=sql_type 分组，组内每根柱=一个维度。
+               title, out_path, figw=11.4, dims=None, dim_colors=None,
+               xtick_labels=None, bar_label_fn=None, bar_label_rotation=0,
+               ylabel='share of per-query time (%)', title_loc='left',
+               legend_right=False, legend_ncol=None):
+    """阶段耗时占比图（100% 堆叠）：横轴=分组类别，组内每根柱=一个维度。
 
     柱内按阶段堆叠并归一化到 100%，段内标注占比；柱顶标注 ms/query 总耗时；
-    柱底短横条标出该柱对应的维度颜色（维度图例在图下方）。
+    柱底短横条标出该柱对应的维度（维度图例在图下方）。
     dims/dim_colors: 组内柱的清单与颜色; 默认取 by_dim 的键 / DIM_COLOR(未知键用灰色)。
+    xtick_labels: 横轴刻度文案; 默认用 sql_types 本身(默认图里横轴是数据集名, 需传短标签)。
+    bar_label_fn/bar_label_rotation: 柱底标注的文案函数与旋转角度; 默认取维度数字、不旋转。
     """
     dims = dims if dims is not None else list(by_dim)
     dim_colors = dim_colors if dim_colors is not None else {d: DIM_COLOR.get(d, '#9aa5b1') for d in dims}
     ndim, nsql = len(dims), len(sql_types)
     fig, ax = plt.subplots(figsize=(figw, 3.2), dpi=200)
-    from matplotlib.transforms import blended_transform_factory
+    from matplotlib.transforms import blended_transform_factory, ScaledTranslation
     tr = blended_transform_factory(ax.transData, ax.transAxes)
+    if bar_label_rotation:
+        # 竖排标注按"点"向下偏移: 不参与 tight_layout, 由 bbox_inches='tight' 扩展画布,
+        # 否则过大的 tick pad 会把坐标区压扁; 横轴数据集标签再让出竖排文字的高度
+        longest = max((bar_label_fn(d) if bar_label_fn else _dim_num(d) for d in dims),
+                      key=len, default='')
+        rot_pt = 7.0 * len(longest) + 6      # 竖排文字占用的纵向点数(14pt 约 7pt/字符)
+        tr_bar = tr + ScaledTranslation(0, -2 / 72.0, fig.dpi_scale_trans)
+        tr_group = tr + ScaledTranslation(0, -(2 + rot_pt + 8) / 72.0, fig.dpi_scale_trans)
     step_handles = [Patch(facecolor=step_colors[s], label=STEP_DISPLAY.get(s, s)) for s in steps]
     # 下面两行和ax.set_xlim(-0.5, nsql - 0.5)一起用于调整分组柱状图之间的间隔关系
     w = 0.7 / ndim                     # 柱宽：组内 5 根
@@ -446,17 +533,32 @@ def draw_share(by_dim, sql_types, steps, step_colors, light_set, dim_labels,
             ax.text(xi, 101.5, fmt_val(tot), ha='center', va='bottom',   # 柱顶 ms/query 总耗时
                     fontsize=12, color=INK, zorder=5)
             # 每根柱下方标注其维度（与 QPS 图一致：组内每根柱对应一个维度）
-            ax.text(xi, -0.012, _dim_num(d), transform=tr, ha='center', va='top',
-                    fontsize=14, color=INK, clip_on=False)
+            lbl = bar_label_fn(d) if bar_label_fn else _dim_num(d)
+            if bar_label_rotation:
+                # ha='right' + rotation_mode='anchor': 竖排文字从锚点向下延伸
+                ax.text(xi, 0.0, lbl, transform=tr_bar, ha='right', va='center',
+                        fontsize=14, color=INK, clip_on=False,
+                        rotation=bar_label_rotation, rotation_mode='anchor')
+            else:
+                ax.text(xi, -0.012, lbl, transform=tr, ha='center', va='top',
+                        fontsize=14, color=INK, clip_on=False)
     # for i in range(0, nsql, 2):
     #     ax.axvspan(i - 0.5, i + 0.5, color='#f2f2f2', zorder=0)   # 隔列底色条（浅灰）
     ax.set_xlim(-0.5, nsql - 0.5)
     ax.set_ylim(0, 108)   # 顶部留出总耗时标注空间
     ax.set_yticks([0, 20, 40, 60, 80, 100])
     ax.set_xticks(range(nsql))
-    ax.set_xticklabels(sql_types, fontsize=20, color=INK)
-    ax.tick_params(axis='x', pad=20)     # 给柱下方的维度标注让位
-    ax.set_ylabel('share of per-query time (%)', fontsize=14, color=INK)
+    if bar_label_rotation:
+        # 数据集标签画在竖排档位标注下方; 横轴本身不再放刻度文字
+        ax.set_xticklabels([])
+        ax.tick_params(axis='x', length=0, pad=0)
+        for i, lab in enumerate(xtick_labels or sql_types):
+            ax.text(i, 0.0, lab, transform=tr_group, ha='center', va='top',
+                    fontsize=20, color=INK, clip_on=False)
+    else:
+        ax.set_xticklabels(xtick_labels or sql_types, fontsize=20, color=INK)
+        ax.tick_params(axis='x', pad=20)     # 给柱下方的维度标注让位
+    ax.set_ylabel(ylabel, fontsize=14, color=INK)
     ax.tick_params(axis='y', labelsize=12, colors=INK)
     ax.grid(axis='y', color=RULE, linewidth=0.7, zorder=0)
     ax.set_axisbelow(True)
@@ -464,14 +566,142 @@ def draw_share(by_dim, sql_types, steps, step_colors, light_set, dim_labels,
         ax.spines[sp].set_visible(False)
     for sp in ('left', 'bottom'):
         ax.spines[sp].set_color(RULE)
-    ax.legend(handles=step_handles, loc='lower center', bbox_to_anchor=(0.5, 1.002),
-              ncol=min(len(steps), 12), fontsize=12, frameon=False, columnspacing=1.2,
-              handlelength=1.4, handleheight=1.2)   # 阶段图例：贴顶（与 QPS 图例一致）
+    leg_kw = dict(ncol=legend_ncol or min(len(steps), 12), fontsize=12, frameon=False,
+                  columnspacing=1.2, handlelength=1.4, handleheight=1.2)
+    if legend_right:
+        # 图例靠右：左侧留空给较长的纵轴标题，避免标题顶端被图例压住
+        ax.legend(handles=step_handles, loc='lower right', bbox_to_anchor=(1.0, 1.002),
+                  **leg_kw)
+    else:
+        ax.legend(handles=step_handles, loc='lower center', bbox_to_anchor=(0.5, 1.002),
+                  **leg_kw)   # 阶段图例：贴顶（与 QPS 图例一致）
     if not SUPPRESS_TITLES:
-        ax.set_title(title, loc='left', fontsize=22, color=INK, pad=52)
-    fig.tight_layout()
+        ax.set_title(title, loc=title_loc, fontsize=22, color=INK, pad=52)
+    if bar_label_rotation:
+        # 竖排标注画在坐标区之外, 交给 tight_layout 会把坐标区压扁; 这里固定边距,
+        # 由 savefig(bbox_inches='tight') 扩展画布容纳下方标注
+        fig.subplots_adjust(left=0.07, right=0.995, top=0.80, bottom=0.10)
+    else:
+        fig.tight_layout()
     save_chart(fig, out_path, bbox_inches='tight', pad_inches=0.35, facecolor='white')
     plt.close(fig)
+
+
+def draw_result_cache_charts(db, engine, paths, wanted_types=None):
+    """每个库两张默认图：不使用 / 使用查询结果缓存（横轴=数据集，组内柱=缓存档）。
+
+    profile 名以 query_/result_ 开头的档位归入"使用查询结果缓存"一张图, 其余归入
+    "不使用"。每根柱的阶段耗时取所绘 sql_type 的算术平均; 柱内 100% 堆叠、柱顶
+    标注 ms/query。配色与字号沿用 draw_share 的既有设置。
+    """
+    per_tbl = {t: load_ck_profiles_avg(p, STEPS12) for t, p in paths.items()}
+    found = []
+    for data in per_tbl.values():
+        for by_sql in data.values():
+            for st in by_sql:
+                if st not in found:
+                    found.append(st)
+    types = ordered_sql_types(found, CK_SQL_TYPES, wanted_types)
+    if not types:
+        print('  (info) %s 无可用 sql_type, 跳过默认图' % db, file=sys.stderr)
+        return []
+    made = []
+    for tag, profiles, axis_name in (('norc', NORC_PROFILES, 'no result cache'),
+                                     ('rc', RC_PROFILES, 'with result cache')):
+        by_prof = profile_by_table(per_tbl, profiles, types, STEPS12)
+        if not by_prof:
+            print('  (info) %s 缺少 %s 档位数据, 跳过' % (db, tag), file=sys.stderr)
+            continue
+        dims = [p for p in profiles if p in by_prof]
+        tables = [t for t in per_tbl if any(t in by_prof[p] for p in dims)]
+        tables.sort(key=lambda t: int(_dim_num(t)) if _dim_num(t).isdigit() else 1 << 30)
+        steps = axis_steps(by_prof)
+        chart = os.path.join(CHART_DIR, '%s_share_%s.eps' % (engine, tag))
+        draw_share(by_prof, tables, steps, STEP_COLOR12, LIGHT12, {p: p for p in dims},
+                   '%s: stage share per query by dataset, %s; top label = ms/query'
+                   % (db, axis_name), chart, figw=16.0, dims=dims,
+                   xtick_labels=[_dim_num(t) for t in tables],
+                   bar_label_fn=lambda p: PROFILE_SHORT.get(p, p),
+                   bar_label_rotation=90)
+        print('[OK] 占比图: %s' % chart)
+        made.append(chart)
+    return made
+
+
+def draw_off_chart(db, engine, paths, wanted_types=None):
+    """原始阶段耗时图: 不使用查询计划缓存、也不使用查询结果缓存(off / ck_off)。
+
+    横轴=sql_type, 组内每根柱=一个数据集; 与改造前的 share_off 图口径一致,
+    数据直接取自新分析 CSV 里的 off 档。
+    """
+    data = {t: load_ck_off(p, OFF_PROF) for t, p in paths.items()}
+    data = {t: d for t, d in data.items() if d}
+    if not data:
+        print('  (info) %s 缺少 %s 档位数据, 跳过原始阶段耗时图' % (db, OFF_PROF), file=sys.stderr)
+        return None
+    steps = pick_steps(data, CK_OFF_STEPS)
+    types = union_sql_types(data.values(), CK_SQL_TYPES, wanted_types)
+    chart = os.path.join(CHART_DIR, '%s_share_off.eps' % engine)
+    draw_share(data, types, steps, STEP_COLOR12, LIGHT12, {t: t for t in data},
+               '%s: stage share per query, no plan cache / no result cache; '
+               'top label = ms/query' % db, chart,
+               dims=list(data), dim_colors={t: table_color(t, '#9aa5b1') for t in data})
+    print('[OK] 占比图: %s' % chart)
+    return chart
+
+
+def draw_cache_benefit_768(db, engine, paths, table, wanted_types=None):
+    """768 维数据集的计划缓存收益图: off / only_plan_cache / plan_cache 三档并排。
+
+    阶段包含计划复用(reuse_ast/reuse_plan)与 normalized_ast; off 作为基准柱,
+    柱顶 ms/query 可直接看出各档相对无计划缓存的收益。
+    """
+    src = paths.get(table)
+    if not src:
+        print('  (info) %s 缺少 %s 数据, 跳过计划缓存收益图' % (db, table), file=sys.stderr)
+        return None
+    profs = load_ck_profiles_avg(src, CK_CACHE_STEPS)
+    series = {p: profs[p] for p in CACHE_BENEFIT_PROFILES if p in profs}
+    types = types_in_all(union_sql_types(series.values(), CK_SQL_TYPES, wanted_types), series) \
+        if series else []
+    if not series or not types:
+        return None
+    chart = os.path.join(CHART_DIR, '%s_share_cache_768.eps' % engine)
+    draw_share(series, types, CK_CACHE_STEPS, STEP_COLOR12, LIGHT12,
+               {p: p for p in series},
+               '%s 768d: plan-cache benefit stage share; top label = ms/query' % db,
+               chart, dims=list(series),
+               bar_label_fn=lambda p: PROFILE_SHORT.get(p, p))
+    print('[OK] 占比图: %s' % chart)
+    return chart
+
+
+def draw_cast_768(db, engine, paths, table, wanted_types=None):
+    """768 维数据集的 cast 档阶段对比图(新增): plan_cache/plan_cast/only_plan_cache/only_plan_cast。
+
+    阶段在计划缓存相关阶段之外额外包含 rewrite_sql; 该阶段只有 cast 且未走计划
+    缓存规范化路径的档位(only_plan_cast)才有值, 其它档位为 0。
+    """
+    src = paths.get(table)
+    if not src:
+        print('  (info) %s 缺少 %s 数据, 跳过 cast 对比图' % (db, table), file=sys.stderr)
+        return None
+    profs = load_ck_profiles_avg(src, CK_CAST_STEPS)
+    series = {p: profs[p] for p in CAST_PROFILES if p in profs}
+    types = types_in_all(union_sql_types(series.values(), CK_SQL_TYPES, wanted_types), series) \
+        if series else []
+    if not series or not types:
+        return None
+    present = set().union(*(row['present'] for by_sql in series.values() for row in by_sql.values()))
+    steps = [s for s in CK_CAST_STEPS if s in present]
+    chart = os.path.join(CHART_DIR, '%s_share_cast_768.eps' % engine)
+    draw_share(series, types, steps, STEP_COLOR12, LIGHT12, {p: p for p in series},
+               '%s 768d: cast-profile stage share (incl. rewrite_sql); top label = ms/query' % db,
+               chart, figw=14.0, dims=list(series),
+               bar_label_fn=lambda p: CAST_SHORT.get(p, PROFILE_SHORT.get(p, p)),
+               bar_label_rotation=90)
+    print('[OK] 占比图: %s' % chart)
+    return chart
 
 
 # ---------------- main ----------------
@@ -501,7 +731,7 @@ def parse_args():
                     help="合并日志中的运行批次数: all(默认) 或正整数 N(传给 analyze --batches)")
     ap.add_argument("--no-chart", action="store_true", help="只写解析汇总 CSV, 不画图")
     ap.add_argument("--cache-charts", action="store_true",
-                    help="额外生成第二组图(各计划缓存档位); 默认只输出无查询计划缓存的默认图")
+                    help="额外生成第二组图(各计划缓存档位); 默认只输出按结果缓存口径分轴的两张默认图")
     ap.add_argument("--sql-types", default="",
                     help="绘图包含的 sql_type 清单, 空格/逗号分隔(如 \"normal cast\"), "
                          "顺序即图中横轴顺序; 默认空=脚本内置默认清单。CSV 中不存在的形态自动跳过")
@@ -650,33 +880,26 @@ def main():
         raise SystemExit('[ERR] 生成图表需要 matplotlib, 或改用日志解析模式: '
                          '%s -t <表名> -n <条数> --no-chart' % os.path.basename(__file__))
 
-    # ---- 默认图: 不使用查询计划缓存（数据文件取自 run-benchmark-loop.sh 的产出） ----
-    # ClickHouse: ck_off
+    # ---- 默认图: 每个库两张(不使用/使用查询结果缓存)，横轴=数据集、组内柱=缓存档 ----
     ck_paths = {t: resolve_optional(loop_csv('clickhouse', t, CK_ROW_COUNT)) for t in CK_TABLES}
     ck_paths = {t: p for t, p in ck_paths.items() if p}
-    ck = {t: load_ck_off(p, OFF_PROF) for t, p in ck_paths.items()}
-    if ck:
-        ck_steps = pick_steps(ck, CK_OFF_STEPS)
-        ck_types = union_sql_types(ck.values(), CK_SQL_TYPES, args.sql_types)
-        draw_share(ck, ck_types, ck_steps, STEP_COLOR12, LIGHT12, {t: t for t in ck},
-                   'ClickHouse: stage share per query, no plan cache; top label = ms/query',
-                   os.path.join(CHART_DIR, 'clickhouse_share_off.eps'),
-                   dims=list(ck), dim_colors={t: table_color(t, '#9aa5b1') for t in ck})
+    if ck_paths:
+        draw_result_cache_charts('ClickHouse', 'clickhouse', ck_paths, args.sql_types)
+        draw_off_chart('ClickHouse', 'clickhouse', ck_paths, args.sql_types)
+        draw_cache_benefit_768('ClickHouse', 'clickhouse', ck_paths, PLAN_CACHE_TABLE,
+                               args.sql_types)
+        draw_cast_768('ClickHouse', 'clickhouse', ck_paths, PLAN_CACHE_TABLE, args.sql_types)
     else:
         print('[warn] 未找到 ClickHouse 分析 CSV(clickhouse-*-log-analysis-1000.csv), 跳过',
               file=sys.stderr)
 
-    # MyScale: off（映射到 ck_off 口径）
     ms_paths = {t: resolve_optional(loop_csv('myscale', t, CK_ROW_COUNT)) for t in CK_TABLES}
     ms_paths = {t: p for t, p in ms_paths.items() if p}
-    ms = {t: load_ck_off(p, OFF_PROF) for t, p in ms_paths.items()}
-    if ms:
-        ms_steps = pick_steps(ms, CK_OFF_STEPS)
-        ms_types = union_sql_types(ms.values(), CK_SQL_TYPES, args.sql_types)
-        draw_share(ms, ms_types, ms_steps, STEP_COLOR12, LIGHT12, {t: t for t in ms},
-                   'MyScale: stage share per query, no plan cache; top label = ms/query',
-                   os.path.join(CHART_DIR, 'myscale_share_off.eps'),
-                   dims=list(ms), dim_colors={t: table_color(t, '#9aa5b1') for t in ms})
+    if ms_paths:
+        draw_result_cache_charts('MyScale', 'myscale', ms_paths, args.sql_types)
+        draw_off_chart('MyScale', 'myscale', ms_paths, args.sql_types)
+        draw_cache_benefit_768('MyScale', 'myscale', ms_paths, PLAN_CACHE_TABLE, args.sql_types)
+        draw_cast_768('MyScale', 'myscale', ms_paths, PLAN_CACHE_TABLE, args.sql_types)
     else:
         print('[warn] 未找到 MyScale 分析 CSV(myscale-*-log-analysis-1000.csv), 跳过',
               file=sys.stderr)
@@ -706,38 +929,30 @@ def main():
         print('charts saved to', CHART_DIR)
         return
 
-    # ---- 第二组(可选): 各计划缓存档位（每个档位一张图，柱=各表） ----
-    ck_prof = {t: load_ck_profiles_avg(p, CK_CACHE_STEPS) for t, p in ck_paths.items()}
-    for prof in CK_CACHE_ORDER:
-        by_tbl = {t: ck_prof[t][prof] for t in ck_prof if prof in ck_prof[t]}
+    # ---- 第二组(可选): 计划缓存档位图（档位组默认只画 ck_off 一张，柱=各表） ----
+    # ck_off 不经过任何缓存路径, reuse_ast/reuse_plan/normalized_ast 在数据里为空,
+    # 因此按实际出现的阶段过滤, 图例只保留核心阶段。
+    for db, engine, paths in (('ClickHouse', 'clickhouse', ck_paths),
+                              ('MyScale', 'myscale', ms_paths)):
+        prof_data = {t: load_ck_profiles_avg(p, CK_CACHE_STEPS) for t, p in paths.items()}
+        by_tbl = {t: d[OFF_PROF] for t, d in prof_data.items() if OFF_PROF in d}
         if not by_tbl:
             continue
         types2 = types_in_all(union_sql_types(by_tbl.values(), CK_SQL_TYPES,
                                               args.sql_types), by_tbl)
         if not types2:
             continue
-        draw_share(by_tbl, types2, CK_CACHE_STEPS, STEP_COLOR12, LIGHT12,
+        present = set().union(*(r['present'] for d in by_tbl.values() for r in d.values()))
+        steps2 = [s for s in CK_CACHE_STEPS if s in present]
+        draw_share(by_tbl, types2, steps2, STEP_COLOR12, LIGHT12,
                    {t: t for t in by_tbl},
-                   'ClickHouse: stage share per query, plan-cache mode %s; '
-                   'top label = ms/query' % prof,
-                   os.path.join(CHART_DIR, 'clickhouse_share_cache_%s.eps' % prof),
-                   dims=list(by_tbl), dim_colors={t: table_color(t, '#9aa5b1') for t in by_tbl})
-
-    ms_prof = {t: load_ck_profiles_avg(p, CK_CACHE_STEPS) for t, p in ms_paths.items()}
-    for prof in CK_CACHE_ORDER:
-        by_tbl = {t: ms_prof[t][prof] for t in ms_prof if prof in ms_prof[t]}
-        if not by_tbl:
-            continue
-        types2 = types_in_all(union_sql_types(by_tbl.values(), CK_SQL_TYPES,
-                                              args.sql_types), by_tbl)
-        if not types2:
-            continue
-        draw_share(by_tbl, types2, CK_CACHE_STEPS, STEP_COLOR12, LIGHT12,
-                   {t: t for t in by_tbl},
-                   'MyScale: stage share per query, plan-cache mode %s; '
-                   'top label = ms/query' % prof,
-                   os.path.join(CHART_DIR, 'myscale_share_cache_%s.eps' % prof),
-                   dims=list(by_tbl), dim_colors={t: table_color(t, '#9aa5b1') for t in by_tbl})
+                   '%s: stage share per query, profile %s; top label = ms/query'
+                   % (db, OFF_PROF),
+                   os.path.join(CHART_DIR, '%s_share_cache_%s.eps' % (engine, OFF_PROF)),
+                   dims=list(by_tbl),
+                   dim_colors={t: table_color(t, '#9aa5b1') for t in by_tbl})
+        print('[OK] 占比图: %s' % os.path.join(CHART_DIR,
+                                               '%s_share_cache_%s.eps' % (engine, OFF_PROF)))
 
     for suffix, paths in pg_paths_by_n.items():
         if not paths:

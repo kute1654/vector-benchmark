@@ -51,82 +51,49 @@ PGVECTOR_CSV_FIELDS = [
     'mean_time', 'p95_time', 'p99_time',
 ]
 
-# Column order for CSV_RESULTS_FILE (MyScale).  string_to_vector_mode /
-# string_to_vector_threads (setting string_to_vector_parallel_mode: 0=serial,
-# 1=blocked, 2=cyclic; threads fixed) are the swept dimension of the MyScale
-# fork's parallel string->vector conversion, so they sit next to sql_type.
-# Same column names as bash-test/clickhouse-benchmark.sh writes, so both CSVs
-# can be analysed together.
-MYSCALE_CSV_FIELDS = [
-    'timestamp', 'experiment_name', 'dataset', 'vector_size', 'distance',
-    'use_query_plan_cache', 'query_plan_cache_enable_CAST',
-    'query_plan_cache_only_vector', 'vector_only_cache_query_plan',
-    'use_query_cache', 'string_to_vector_mode', 'string_to_vector_threads',
+# 跨引擎统一的结果列（MyScale / ClickHouse 两条分支都按这套 schema 落盘）。
+# 两个引擎仍然各写各的文件（benchmark_results.csv / clickhouse_benchmark_results.csv），
+# 但列名、列序完全一致，可以直接纵向合并或用同一套脚本分析：
+#   * engine 列区分来源，合并后不会混淆；
+#   * 缓存维度统一用 use_query_plan_cache / query_plan_cache_only_vector
+#     （ClickHouse 内部的 vector_query_plan_cache 只是 setting 名，落盘时映射过来）；
+#   * 索引配置与容量：index_type / index_params（含 ef_c/m/quantization）、
+#     构建时间、压缩/解压体积、内存、capacity 与取值来源；
+#   * 延迟列 mean_time/p95_time/p99_time 单位为秒，MyScale 当前未采集时留空。
+BENCHMARK_CSV_FIELDS = [
+    'timestamp', 'engine', 'experiment_name', 'dataset', 'vector_size', 'distance',
+    'use_query_plan_cache', 'enable_vector_rewrite',
+    'query_plan_cache_only_vector', 'vector_only_cache_query_plan', 'use_query_cache',
     'sql_type', 'parallel', 'top', 'test_duration', 'ef_s',
+    'index_type', 'ef_c', 'm', 'quantization', 'vector_index_build_time',
+    'vector_index_size_bytes', 'vector_index_size_uncompressed_bytes',
+    'vector_index_size_source',
     'rps', 'recall', 'mean_precisions', 'mrr',
+    'mean_time', 'p95_time', 'p99_time',
 ]
 
-# Column order for CLICKHOUSE_CSV_FILE.  The vector_*_query_plan_cache names
-# differ from MyScale's (ToT engine variant), so ClickHouse keeps its own schema
-# and its own output file (never merged with the MyScale benchmark_results.csv).
-CLICKHOUSE_CSV_FIELDS = [
-    'timestamp', 'experiment_name', 'dataset', 'vector_size', 'distance',
-    'vector_query_plan_cache', 'vector_use_cast', 'vector_query_plan_cache_only_vector',
-    'vector_only_cache_query_plan',
-    'use_query_cache',
-    'sql_type', 'parallel', 'top', 'test_duration', 'ef_s',
-    'rps', 'recall', 'mean_precisions', 'mrr', 'mean_time', 'p95_time', 'p99_time',
-]
+# 保留旧名字作为别名，避免外部脚本/导入失效；两者是同一个列表。
+MYSCALE_CSV_FIELDS = BENCHMARK_CSV_FIELDS
+CLICKHOUSE_CSV_FIELDS = BENCHMARK_CSV_FIELDS
 
 # string_to_vector_parallel_threads used when a config turns on the parallel
 # string->vector dimension but does not name a thread count.  Same default as
 # STRING_TO_VECTOR_THREADS in bash-test/clickhouse-benchmark.sh.
 SV_DEFAULT_THREADS = 8
 
-
-def string_to_vector_combos(upload_params: dict):
-    """Expand upload_params into the (mode, threads) pairs to benchmark.
-
-    Returns (configured, combos).  configured=False means the config does not
-    mention the parallel string->vector dimension at all, in which case we leave
-    the server setting alone (and record 0/0 in the CSV).
-    """
-    upload_params = upload_params or {}
-    modes = upload_params.get("string_to_vector_parallel_mode", None)
-    threads = upload_params.get("string_to_vector_parallel_threads", None)
-    if modes is None and threads is None:
-        return False, [(0, 0)]
-    if modes is None:
-        modes = [0]
-    elif not isinstance(modes, list):
-        modes = [modes]
-    if threads is None:
-        threads = [SV_DEFAULT_THREADS]
-    elif not isinstance(threads, list):
-        threads = [threads]
-    return True, [(m, t) for m in modes for t in threads]
-
-
-def string_to_vector_combos_for_row(cache_mode, configured: bool, combos):
-    """Narrow sv combos to what can actually take effect for one plan-cache mode.
-
-    The conversion only happens when a query plan (or its AST) is restored from
-    the plan cache, so with enable_query_plan_cache=0 every parallel mode is
-    unreachable: run one mode=0 row instead of N identical ones.  Mirrors
-    normalize_string_to_vector_modes in bash-test/clickhouse-benchmark.sh.
-    """
-    if configured and int(cache_mode) != 0:
-        return combos
-    return [(0, combos[0][1] if configured else 0)]
-
-
-def _ensure_csv_schema(path, fieldnames):
+def _ensure_csv_schema(path, fieldnames, defaults=None, renames=None, splits=None):
     """Migrate an existing results CSV to the current header, if needed.
 
     Older runs wrote the CSV without the newest columns.  Appending a wider row
     to a narrower file would silently shift every value one column left, so
     rewrite the file in place with the new header and pad the old rows with
     empty values.
+
+    defaults : 旧行缺失该列时写入的默认值（如 engine=myscale/clickhouse）。
+    renames  : 旧列名 -> 新列名（如 ClickHouse 的 vector_query_plan_cache
+               统一成 use_query_plan_cache），迁移时保留历史值。
+    splits   : 旧列(JSON) -> 新列名元组，例如 index_params 拆成
+               ef_c/m/quantization，迁移时把 JSON 里的键值展开到独立列。
     """
     path = str(path)
     if not os.path.exists(path):
@@ -143,6 +110,24 @@ def _ensure_csv_schema(path, fieldnames):
         writer.writerow(fieldnames)
         for row in rows:
             record = dict(zip(old_header or [], row))
+            for old_name, new_name in (renames or {}).items():
+                if old_name in record and new_name not in record:
+                    record[new_name] = record[old_name]
+            for old_name, target_names in (splits or {}).items():
+                raw = record.get(old_name)
+                if not raw:
+                    continue
+                try:
+                    parsed = json.loads(raw)
+                except (TypeError, ValueError):
+                    parsed = {}
+                if isinstance(parsed, dict):
+                    for name in target_names:
+                        if name in parsed and not record.get(name):
+                            record[name] = parsed[name]
+            for name, value in (defaults or {}).items():
+                if not record.get(name):
+                    record[name] = value
             writer.writerow([record.get(name, '') for name in fieldnames])
     os.replace(tmp, path)
     warn(f"migrated {path} header: added missing columns {set(fieldnames) - set(old_header or [])}")
@@ -200,9 +185,16 @@ class BaseClient:
         self.index_create_parameter["fts_idx_cols"] = upload_params.get("fts_idx_cols")
         self.index_create_parameter["fts_idx_params"] = upload_params.get("fts_idx_params")
 
+        # 表名与索引参数一并打印: 索引参数（ef_c/m 等）现在会体现在自动表名里,
+        # 先把"这次实验落在哪张表、用什么索引"打出来, 避免多套索引实验混淆。
+        index_params = self.index_create_parameter.get("index_params") or {}
         compact_kv(
             "client",
             name=name,
+            table=(self.uploader.connection_params or {}).get("table", ""),
+            index_type=self.index_create_parameter.get("index_type") or "-",
+            index_params=json.dumps(index_params, sort_keys=True,
+                                    separators=(",", ":")) if index_params else "-",
             searchers=len(self.searchers),
             uploader=1,
         )
@@ -236,7 +228,7 @@ class BaseClient:
 
     def save_search_and_upload_results(
             self, search_results: dict, search_id: int, search_params: dict,
-            upload_params: dict, upload_results: dict, result_group: str, cache_mode: int, CAST_mode: int, only_vector: int, only_cache_query_plan: int, result_cache: int = 0
+            upload_params: dict, upload_results: dict, result_group: str, cache_mode: int, rewrite_mode: int, only_vector: int, only_cache_query_plan: int, result_cache: int = 0
     ):
         """把一次搜索（连同写入统计）写成 JSON 明细。
 
@@ -249,9 +241,7 @@ class BaseClient:
         parallel = (search_params or {}).get("parallel", 1)
         top = (search_params or {}).get("top", None)
         top_label = top if top is not None else "default"
-        sv_mode = (search_params or {}).get("string_to_vector_parallel_mode")
-        sv_label = "default" if sv_mode is None else str(sv_mode)
-        experiments_file = (f"{self.name}-search-{search_id}-cache-{cache_mode}-CAST-{CAST_mode}-only_vector-{only_vector}-only_cache_query_plan-{only_cache_query_plan}-result_cache-{result_cache}-sv_mode-{sv_label}-parallel-{parallel}"
+        experiments_file = (f"{self.name}-search-{search_id}-cache-{cache_mode}-rewrite-{rewrite_mode}-only_vector-{only_vector}-only_cache_query_plan-{only_cache_query_plan}-result_cache-{result_cache}-parallel-{parallel}"
                             f"-top-{top_label}-{timestamp}.json")
         step(f"saved search results: results/json/{experiments_file}")
         with open(JSON_DIR / experiments_file, "w") as out:
@@ -281,15 +271,10 @@ class BaseClient:
                 if search_params_output.get(k, dv) == dv and k in search_params_output:
                     search_params_output.pop(k, None)
             search_results["cache_mode"] = cache_mode
-            search_results["CAST_mode"] = CAST_mode
+            search_results["rewrite_mode"] = rewrite_mode
             search_results["only_vector"] = only_vector
             search_results["only_cache_query_plan"] = only_cache_query_plan
             search_results["use_result_cache"] = int(result_cache)
-            if sv_mode is not None:
-                search_results["string_to_vector_mode"] = int(sv_mode)
-                search_results["string_to_vector_threads"] = int(
-                    (search_params or {}).get("string_to_vector_parallel_threads", 0) or 0
-                )
             payload = {
                 "result_group": result_group,  # single search or hybrid search
                 "meta": meta,
@@ -410,12 +395,16 @@ class BaseClient:
                 "If that happens, reduce search_params.parallel in the config and the dataset queries_pool_size field in datasets.json (see README.md)."
             )
 
-    def save_to_csv(self, search_results, search_params, dataset_config, cache_mode, CAST_mode, only_vector, only_cache_query_plan, query_cache, sql_type="cast_array", sv_mode=0, sv_threads=0):
+    def save_to_csv(self, search_results, search_params, dataset_config, cache_mode, rewrite_mode, only_vector, only_cache_query_plan, query_cache, sql_type="cast_array", upload_results=None):
         """
         Save benchmark results to CSV file with all required parameters for comparison.
 
-        sv_mode / sv_threads: the string->vector parallel conversion settings this
-        row ran with (MyScale fork); 0/0 when the dimension is not configured.
+        index_type / ef_c / m / quantization / vector_index_build_time /
+        vector_index_size_bytes / vector_index_size_uncompressed_bytes /
+        vector_index_size_source:
+        这次实验实际用的索引配置与它的构建耗时、索引体积。
+        换 ef_c/m/索引类型/量化 后，召回率、QPS、构建时间、索引体积都能在同一张
+        CSV 里按这几列区分，不需要再去翻 JSON 或建表语句。
 
         追加一行到 ``results/csv/benchmark_results.csv``（MyScale 专用表结构）。
         写入前先做表头迁移，避免旧文件列数不足导致数据整体错位；任何异常
@@ -425,37 +414,64 @@ class BaseClient:
             parallel = search_params.get("parallel", 0)
             test_duration = search_params.get("test_duration", 0)
             ef_s = search_params.get("params", {}).get("ef_s", 0) if isinstance(search_params.get("params"), dict) else 0
-            
+
             # 历史字段名沿用 rps；时间字段（mean/p95/p99）的单位是秒。
             qps = search_results.get("rps", 0)
 
+            # self.index_create_parameter 是实验开始时的索引参数快照。
+            index_type = (self.index_create_parameter or {}).get("index_type") or ""
+            index_params = (self.index_create_parameter or {}).get("index_params") or {}
+            upload_results = upload_results or {}
+            build_time = float(upload_results.get("vector_index_build_time", -1) or -1)
+            # 注意: 0 是合法值(例如索引尚未常驻内存), 不能用 `or -1` 把 0 吞掉
+            size_raw = upload_results.get("vector_index_size_bytes")
+            uncompressed_raw = upload_results.get("vector_index_size_uncompressed_bytes")
+            index_size = -1 if size_raw is None else int(size_raw)
+            index_uncompressed = -1 if uncompressed_raw is None else int(uncompressed_raw)
+            size_source = upload_results.get("vector_index_size_source") or ""
+
             csv_row = {
                 'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                'engine': 'myscale',
                 'experiment_name': self.name,
                 'dataset': getattr(dataset_config, 'name', ''),
                 'vector_size': getattr(dataset_config, 'vector_size', 0),
                 'distance': getattr(dataset_config, 'distance', ''),
                 'use_query_plan_cache': int(cache_mode),
-                'query_plan_cache_enable_CAST': int(CAST_mode),
+                'enable_vector_rewrite': int(rewrite_mode),
                 'query_plan_cache_only_vector': int(only_vector),
                 'vector_only_cache_query_plan': int(only_cache_query_plan),
                 'use_query_cache': int(query_cache),
-                'string_to_vector_mode': int(sv_mode),
-                'string_to_vector_threads': int(sv_threads),
                 'sql_type': sql_type,
                 'parallel': int(parallel),
                 'top': int(search_params.get("top") or 0),
                 'test_duration': int(test_duration),
                 'ef_s': int(ef_s),
+                'index_type': index_type,
+                # 索引参数拆成独立列（ef_c / m / quantization），不再塞进一列 JSON，
+                # 便于直接按列排序、筛选和画图。
+                'ef_c': index_params.get("ef_c", ""),
+                'm': index_params.get("m", ""),
+                'quantization': index_params.get("quantization", ""),
+                'vector_index_build_time': round(build_time, 3),
+                'vector_index_size_bytes': index_size,
+                'vector_index_size_uncompressed_bytes': index_uncompressed,
+                'vector_index_size_source': size_source,
                 'rps': float(qps),
                 'recall': search_results.get("recall", 0),
                 'mean_precisions': search_results.get("mean_precisions", 0),
                 'mrr': search_results.get("mrr", 0),
+                # MyScale 目前不采集延迟；留空而不是写 0，避免被误读成 0 秒。
+                'mean_time': search_results.get("mean_time", ""),
+                'p95_time': search_results.get("p95_time", ""),
+                'p99_time': search_results.get("p99_time", ""),
             }
             
             file_exists = os.path.exists(CSV_RESULTS_FILE)
 
-            _ensure_csv_schema(CSV_RESULTS_FILE, MYSCALE_CSV_FIELDS)
+            _ensure_csv_schema(CSV_RESULTS_FILE, MYSCALE_CSV_FIELDS,
+                               defaults={'engine': 'myscale'},
+                               splits={'index_params': ('ef_c', 'm', 'quantization')})
 
             with open(CSV_RESULTS_FILE, 'a', newline='') as csvfile:
                 fieldnames = MYSCALE_CSV_FIELDS
@@ -488,19 +504,18 @@ class BaseClient:
         search_number = self.uploader.upload_params.get("search_number", 1)
         search_number = int(search_number or 1)
         use_query_plan_cache = self.uploader.upload_params.get("use_query_plan_cache", self.uploader.upload_params.get("enable_query_plan_cache", [0]))
-        query_plan_cache_enable_CAST = self.uploader.upload_params.get("query_plan_cache_enable_CAST", [0])
+        enable_vector_rewrite = self.uploader.upload_params.get("enable_vector_rewrite", [0])
         query_plan_cache_only_vector = self.uploader.upload_params.get("query_plan_cache_only_vector", [0])
         vector_only_cache_query_plan = self.uploader.upload_params.get("vector_only_cache_query_plan", [0])
         use_query_cache = self.uploader.upload_params.get("use_query_cache", [0])
         sql_type_values = self.uploader.upload_params.get("sql_type", ["cast_array"])
-        # Parallel string->vector conversion (MyScale fork).  mode is the swept
-        # dimension; threads is a fixed value (like STRING_TO_VECTOR_THREADS in
-        # bash-test/clickhouse-benchmark.sh), but a list is accepted as an axis too.
-        sv_configured, sv_combos = string_to_vector_combos(self.uploader.upload_params)
+        # 注: 早期版本这里还会取 string->vector 并行转换维度 (sv_mode/sv_threads),
+        # 但该维度已从下标循环与 CSV 列里移除; 保留那次调用会因辅助函数
+        # string_to_vector_combos 不存在而直接 NameError (MyScale 全流程跑不起来)。
         if not isinstance(use_query_plan_cache, list):
             use_query_plan_cache = [use_query_plan_cache]
-        if not isinstance(query_plan_cache_enable_CAST, list):
-            query_plan_cache_enable_CAST = [query_plan_cache_enable_CAST]
+        if not isinstance(enable_vector_rewrite, list):
+            enable_vector_rewrite = [enable_vector_rewrite]
         if not isinstance(query_plan_cache_only_vector, list):
             query_plan_cache_only_vector = [query_plan_cache_only_vector]
         if not isinstance(vector_only_cache_query_plan, list):
@@ -510,13 +525,11 @@ class BaseClient:
         if not isinstance(sql_type_values, list):
             sql_type_values = [sql_type_values]
         for cache_mode in use_query_plan_cache:
-            row_sv_combos = string_to_vector_combos_for_row(cache_mode, sv_configured, sv_combos)
-            for CAST_mode in query_plan_cache_enable_CAST:
+            for rewrite_mode in enable_vector_rewrite:
                 for only_vector in query_plan_cache_only_vector:
                     for only_cache_query_plan in vector_only_cache_query_plan:
                         for query_cache in use_query_cache:
                             for sql_type in sql_type_values:
-                              for sv_mode, sv_threads in row_sv_combos:
                                 # 把当前迭代的缓存维度写进 search_params 的副本；
                                 # 每次返回新 dict，避免各组合之间互相污染。
                                 def with_cache_modes(search_params):
@@ -529,14 +542,11 @@ class BaseClient:
                                     """
                                     params = dict(search_params or {})
                                     params["use_query_plan_cache"] = int(cache_mode)
-                                    params["query_plan_cache_enable_CAST"] = int(CAST_mode)
+                                    params["enable_vector_rewrite"] = int(rewrite_mode)
                                     params["query_plan_cache_only_vector"] = int(only_vector)
                                     params["vector_only_cache_query_plan"] = int(only_cache_query_plan)
                                     params["use_query_cache"] = int(query_cache)
                                     params["sql_type"] = sql_type
-                                    if sv_configured:
-                                        params["string_to_vector_parallel_mode"] = int(sv_mode)
-                                        params["string_to_vector_parallel_threads"] = int(sv_threads)
                                     return params
 
                                 if self.searchers and not getattr(self, "_table_warmup_done", False):
@@ -547,8 +557,8 @@ class BaseClient:
                                         last_searcher = duration_searchers[-1]
                                         last_test_duration = int((last_searcher.search_params or {}).get("test_duration", 0) or 0)
                                         stage("WARMUP")
-                                        # 预热时长取配置 test_duration，但至少 60 秒
-                                        warmup_seconds = max(60, last_test_duration)
+                                        # 预热时长取配置 test_duration，但至少 10 秒
+                                        warmup_seconds = max(10, last_test_duration)
                                         warmup_search_params = with_cache_modes(last_searcher.search_params)
                                         warmup_search_params["test_duration"] = warmup_seconds
                                         warmup_search_params["_warmup"] = True
@@ -566,7 +576,7 @@ class BaseClient:
                                             top=warmup_search_params.get("top"),
                                             test_duration=warmup_search_params.get("test_duration"),
                                             use_query_plan_cache=warmup_search_params.get("use_query_plan_cache"),
-                                            query_plan_cache_enable_CAST=warmup_search_params.get("query_plan_cache_enable_CAST"),
+                                            enable_vector_rewrite=warmup_search_params.get("enable_vector_rewrite"),
                                             query_plan_cache_only_vector=warmup_search_params.get("query_plan_cache_only_vector"),
                                             vector_only_cache_query_plan=warmup_search_params.get("vector_only_cache_query_plan"),
                                             use_query_cache=warmup_search_params.get("use_query_cache"),
@@ -619,12 +629,10 @@ class BaseClient:
                                                 top=effective_search_params.get("top"),
                                                 test_duration=effective_search_params.get("test_duration"),
                                                 use_query_plan_cache=effective_search_params.get("use_query_plan_cache"),
-                                                query_plan_cache_enable_CAST=effective_search_params.get("query_plan_cache_enable_CAST"),
+                                                enable_vector_rewrite=effective_search_params.get("enable_vector_rewrite"),
                                                 query_plan_cache_only_vector=effective_search_params.get("query_plan_cache_only_vector"),
                                                 vector_only_cache_query_plan=effective_search_params.get("vector_only_cache_query_plan"),
                                                 use_query_cache=effective_search_params.get("use_query_cache"),
-                                                string_to_vector_mode=effective_search_params.get("string_to_vector_parallel_mode"),
-                                                string_to_vector_threads=effective_search_params.get("string_to_vector_parallel_threads"),
                                                 sql_type=effective_search_params.get("sql_type"),
                                                 **params,
                                             )
@@ -698,7 +706,7 @@ class BaseClient:
                                             upload_results=upload_stats,
                                             result_group=dataset.config.result_group,
                                             cache_mode=cache_mode,
-                                            CAST_mode=CAST_mode,
+                                            rewrite_mode=rewrite_mode,
                                             only_vector=only_vector,
                                             only_cache_query_plan=only_cache_query_plan,
                                             result_cache=query_cache,
@@ -708,13 +716,12 @@ class BaseClient:
                                             search_params=effective_search_params,
                                             dataset_config=dataset.config,
                                             cache_mode=cache_mode,
-                                            CAST_mode=CAST_mode,
+                                            rewrite_mode=rewrite_mode,
                                             only_vector=only_vector,
                                             only_cache_query_plan=only_cache_query_plan,
                                             query_cache=query_cache,
                                             sql_type=sql_type,
-                                            sv_mode=sv_mode,
-                                            sv_threads=effective_search_params.get("string_to_vector_parallel_threads", 0),
+                                            upload_results=upload_stats,
                                         )
                                 if recall_only and recall_only_results:
                                     self.save_recall_only_results(recall_only_results)
@@ -738,7 +745,7 @@ class BaseClient:
         # 读取所有缓存相关参数，每个参数都是独立的一等配置项
         # 参照 MyScale 引擎的做法，不再使用旧的编码合并方案
         vector_query_plan_cache = self.uploader.upload_params.get("vector_query_plan_cache", [0])
-        vector_use_cast = self.uploader.upload_params.get("vector_use_cast", [0])
+        enable_vector_rewrite = self.uploader.upload_params.get("enable_vector_rewrite", [0])
         vector_query_plan_cache_only_vector = self.uploader.upload_params.get("vector_query_plan_cache_only_vector", [0])
         # vector_only_cache_query_plan: 独立控制"仅缓存 QueryPlan"模式
         # 0 = 缓存完整执行计划, 1 = 仅缓存 QueryPlan（减少缓存占用）
@@ -751,8 +758,8 @@ class BaseClient:
         # Normalize to lists
         if not isinstance(vector_query_plan_cache, list):
             vector_query_plan_cache = [vector_query_plan_cache]
-        if not isinstance(vector_use_cast, list):
-            vector_use_cast = [vector_use_cast]
+        if not isinstance(enable_vector_rewrite, list):
+            enable_vector_rewrite = [enable_vector_rewrite]
         if not isinstance(vector_query_plan_cache_only_vector, list):
             vector_query_plan_cache_only_vector = [vector_query_plan_cache_only_vector]
         if not isinstance(vector_only_cache_query_plan, list):
@@ -765,7 +772,7 @@ class BaseClient:
         # 使用嵌套循环遍历所有参数组合，确保每种组合都被测试到
         # 每个参数都是独立维度，不再像旧方案那样编码到单个整数中
         for cache_mode in vector_query_plan_cache:
-            for CAST_mode in vector_use_cast:
+            for rewrite_mode in enable_vector_rewrite:
                 for only_vector in vector_query_plan_cache_only_vector:
                     for only_cache_query_plan in vector_only_cache_query_plan:
                         for query_cache in use_query_cache:
@@ -777,12 +784,12 @@ class BaseClient:
 
                                     键名与 MyScale 那套有意不同（这里用
                                     ``vector_query_plan_cache`` /
-                                    ``vector_use_cast``），因为两个引擎后端对同一
+                                    ``enable_vector_rewrite``），因为两个引擎后端对同一
                                     语义的开关名不同；就地写原 dict 会污染后续组合。
                                     """
                                     params = dict(search_params or {})
                                     params["vector_query_plan_cache"] = int(cache_mode)
-                                    params["vector_use_cast"] = int(CAST_mode)
+                                    params["enable_vector_rewrite"] = int(rewrite_mode)
                                     params["vector_query_plan_cache_only_vector"] = int(only_vector)
                                     # 直接传递独立的 only_cache_query_plan（仅缓存 QueryPlan）
                                     params["vector_only_cache_query_plan"] = int(only_cache_query_plan)
@@ -803,7 +810,7 @@ class BaseClient:
                                         "top": params_dict.get("top"),
                                         "test_duration": params_dict.get("test_duration"),
                                         "vector_query_plan_cache": params_dict.get("vector_query_plan_cache"),
-                                        "vector_use_cast": params_dict.get("vector_use_cast"),
+                                        "enable_vector_rewrite": params_dict.get("enable_vector_rewrite"),
                                         "vector_only_cache_query_plan": params_dict.get("vector_only_cache_query_plan"),
                                         "use_query_cache": params_dict.get("use_query_cache"),
                                         "sql_type": params_dict.get("sql_type"),
@@ -821,8 +828,8 @@ class BaseClient:
                                         last_searcher = duration_searchers[-1]
                                         last_test_duration = int((last_searcher.search_params or {}).get("test_duration", 0) or 0)
                                         stage("WARMUP")
-                                        # 预热时长取配置 test_duration，但至少 60 秒
-                                        warmup_seconds = max(60, last_test_duration)
+                                        # 预热时长取配置 test_duration，但至少 10 秒
+                                        warmup_seconds = max(10, last_test_duration)
                                         warmup_search_params = with_cache_modes(last_searcher.search_params)
                                         warmup_search_params["test_duration"] = warmup_seconds
                                         warmup_search_params["_warmup"] = True
@@ -940,7 +947,7 @@ class BaseClient:
                                             upload_results=upload_stats,
                                             result_group=dataset.config.result_group,
                                             cache_mode=cache_mode,
-                                            CAST_mode=CAST_mode,
+                                            rewrite_mode=rewrite_mode,
                                             only_vector=only_vector,
                                             only_cache_query_plan=only_cache_query_plan,
                                             result_cache=query_cache,
@@ -951,16 +958,17 @@ class BaseClient:
                                             search_params=effective_search_params,
                                             dataset_config=dataset.config,
                                             cache_mode=cache_mode,
-                                            CAST_mode=CAST_mode,
+                                            rewrite_mode=rewrite_mode,
                                             only_vector=only_vector,
                                             only_cache_query_plan=only_cache_query_plan,
                                             query_cache=query_cache,
                                             sql_type=sql_type,
+                                            upload_results=upload_stats,
                                         )
                                 if recall_only and recall_only_results:
                                     self.save_recall_only_results(recall_only_results)
 
-    def save_clickhouse_to_csv(self, search_results, search_params, dataset_config, cache_mode, CAST_mode, only_vector, only_cache_query_plan=0, query_cache=0, sql_type="cast_array"):
+    def save_clickhouse_to_csv(self, search_results, search_params, dataset_config, cache_mode, rewrite_mode, only_vector, only_cache_query_plan=0, query_cache=0, sql_type="cast_array", upload_results=None):
         """
         Save ClickHouse benchmark results to CSV file with all required parameters for comparison.
 
@@ -970,7 +978,7 @@ class BaseClient:
 
         Args:
             cache_mode: vector_query_plan_cache 值 (0/1)
-            CAST_mode: vector_use_cast 值 (0/1)
+            rewrite_mode: enable_vector_rewrite 值 (0/1)
             only_vector: vector_query_plan_cache_only_vector 值 (0/1)
             only_cache_query_plan: vector_only_cache_query_plan (仅缓存 QueryPlan, 0/1)
             query_cache: use_query_cache (查询结果缓存, 0/1)
@@ -985,16 +993,31 @@ class BaseClient:
             # Extract QPS from search results
             qps = search_results.get("rps", 0)
 
+            # 索引配置与容量：index_type/index_params 取配置快照（含 ef_c/m/
+            # quantization），构建时间/体积取 post_upload 的返回值。
+            index_type = (self.index_create_parameter or {}).get("index_type") or ""
+            index_params = (self.index_create_parameter or {}).get("index_params") or {}
+            upload_results = upload_results or {}
+            build_time = float(upload_results.get("vector_index_build_time", -1) or -1)
+            size_raw = upload_results.get("vector_index_size_bytes")
+            uncompressed_raw = upload_results.get("vector_index_size_uncompressed_bytes")
+            index_size = -1 if size_raw is None else int(size_raw)
+            index_uncompressed = -1 if uncompressed_raw is None else int(uncompressed_raw)
+            size_source = upload_results.get("vector_index_size_source") or ""
+
             # Prepare CSV row data
             csv_row = {
                 'timestamp': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+                'engine': 'clickhouse',
                 'experiment_name': self.name,
                 'dataset': getattr(dataset_config, 'name', ''),
                 'vector_size': getattr(dataset_config, 'vector_size', 0),
                 'distance': getattr(dataset_config, 'distance', ''),
-                'vector_query_plan_cache': int(cache_mode),
-                'vector_use_cast': int(CAST_mode),
-                'vector_query_plan_cache_only_vector': int(only_vector),
+                # 与 MyScale CSV 统一列名：内部 setting 是 vector_query_plan_cache，
+                # 落盘时映射成 use_query_plan_cache。
+                'use_query_plan_cache': int(cache_mode),
+                'enable_vector_rewrite': int(rewrite_mode),
+                'query_plan_cache_only_vector': int(only_vector),
                 # vector_only_cache_query_plan: 独立存储，不从 cache_mode 推导
                 'vector_only_cache_query_plan': int(only_cache_query_plan),
                 # use_query_cache: 独立存储，不从 cache_mode 推导
@@ -1004,6 +1027,16 @@ class BaseClient:
                 'top': int(search_params.get("top") or 0),
                 'test_duration': int(test_duration),
                 'ef_s': int(ef_s),
+                'index_type': index_type,
+                # 索引参数拆成独立列（ef_c / m / quantization），不再塞进一列 JSON，
+                # 便于直接按列排序、筛选和画图。
+                'ef_c': index_params.get("ef_c", ""),
+                'm': index_params.get("m", ""),
+                'quantization': index_params.get("quantization", ""),
+                'vector_index_build_time': round(build_time, 3),
+                'vector_index_size_bytes': index_size,
+                'vector_index_size_uncompressed_bytes': index_uncompressed,
+                'vector_index_size_source': size_source,
                 'rps': float(qps),
                 'recall': search_results.get("recall", 0),
                 'mean_precisions': search_results.get("mean_precisions", 0),
@@ -1014,7 +1047,12 @@ class BaseClient:
             }
 
             # Write to CSV file
-            _ensure_csv_schema(CLICKHOUSE_CSV_FILE, CLICKHOUSE_CSV_FIELDS)
+            _ensure_csv_schema(
+                CLICKHOUSE_CSV_FILE, CLICKHOUSE_CSV_FIELDS,
+                defaults={'engine': 'clickhouse'},
+                renames={'vector_query_plan_cache': 'use_query_plan_cache',
+                         'vector_query_plan_cache_only_vector': 'query_plan_cache_only_vector'},
+                splits={'index_params': ('ef_c', 'm', 'quantization')})
 
             file_exists = os.path.exists(CLICKHOUSE_CSV_FILE)
 
@@ -1239,7 +1277,7 @@ class BaseClient:
                                     upload_results=upload_stats,
                                     result_group=dataset.config.result_group,
                                     cache_mode=use_cache_val,
-                                    CAST_mode=0,
+                                    rewrite_mode=0,
                                     only_vector=0,
                                     only_cache_query_plan=0,
                                     result_cache=result_cache_val

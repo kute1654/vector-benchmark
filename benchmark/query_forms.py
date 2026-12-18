@@ -174,23 +174,23 @@ def _profiles(target: dict[str, Any], requested: list[str]) -> list[dict[str, An
 def _check_endpoint_conflicts(targets: list[dict[str, Any]]) -> None:
     """Refuse to measure two engines against the same host:port in one run.
 
-    ClickHouse and MyScale both listen on the same port (typically 9000), so at most one
-    of them can be up at a time.  A config that lists both on the same endpoint would
+    ClickHouse defaults to port 9000 and MyScale to 9100, and at most one of them can be
+    up at a time.  A config that lists both on the same endpoint would
     silently query whichever server happens to own the port, and the other engine's
     queries would be executed with setting names its server ignores - giving fake
     plan-cache numbers.  Such engines must be measured in separate, sequential runs
     (``--engines <target>``), each against its own running server.
 
-    中文：同一 ``host:port`` 只允许出现一个引擎。ClickHouse 与 MyScale 默认都
-    监听 9000，且各自只认自己那套 SETTINGS 名；混跑会把请求发给错误的服务端，
+    中文：同一 ``host:port`` 只允许出现一个引擎。ClickHouse 默认 9000、MyScale 默认
+    9100，且各自只认自己那套 SETTINGS 名；混跑会把请求发给错误的服务端，
     得到"设置被忽略但仍返回成功"的假计划缓存数据。默认端口按引擎推断：
-    pgvector 5432、polardb 5433、ClickHouse 系 9000。
+    pgvector 5432、polardb 5433、ClickHouse 9000、MyScale 9100。
     """
     owner: dict[tuple[str, int], str] = {}
     for target in targets:
         conn = target.get("connection_params") or {}
         engine = str(target.get("engine", "")).lower()
-        default_port = {"pgvector": 5432, "polardb": 5433}.get(engine, 9000)
+        default_port = {"pgvector": 5432, "polardb": 5433, "myscale": 9100}.get(engine, 9000)
         endpoint = (conn.get("host", "127.0.0.1"), int(conn.get("port", default_port)))
         other = owner.get(endpoint)
         if other is not None and other != engine:
@@ -277,8 +277,9 @@ def _sample(target: dict[str, Any], count: int):
             conn.get("user", "postgres"), conn.get("password", ""),
             conn.get("database", "postgres"), table, count,
         )
+    default_ch_port = 9100 if engine == "myscale" else 9000
     return sample_vectors_clickhouse(
-        conn.get("host", "127.0.0.1"), int(conn.get("port", 9000)), table, count
+        conn.get("host", "127.0.0.1"), int(conn.get("port", default_ch_port)), table, count
     )
 
 
@@ -327,7 +328,7 @@ def _connect(target: dict[str, Any]):
     """按引擎建立一条新连接（调用方负责关闭）。
 
     pg/polardb 用 psycopg2，默认端口 5432/5433；clickhouse/myscale 用
-    ``clickhouse_driver.Client``，默认端口 9000、用户 default。两种驱动接口
+    ``clickhouse_driver.Client``，默认端口 ClickHouse 9000 / MyScale 9100、用户 default。两种驱动接口
     不同：前者需要 cursor 并显式提交/回滚，后者直接 ``execute`` 返回行。
     """
     engine = str(target["engine"]).lower()
@@ -341,8 +342,9 @@ def _connect(target: dict[str, Any]):
             dbname=conn.get("database", "postgres"),
         )
     from clickhouse_driver import Client
+    default_ch_port = 9100 if engine == "myscale" else 9000
     return Client(
-        host=conn.get("host", "127.0.0.1"), port=int(conn.get("port", 9000)),
+        host=conn.get("host", "127.0.0.1"), port=int(conn.get("port", default_ch_port)),
         user=conn.get("user", "default"), password=conn.get("password", ""),
         database=conn.get("database", "default"),
     )
