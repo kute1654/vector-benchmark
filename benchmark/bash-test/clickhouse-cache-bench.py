@@ -63,9 +63,14 @@ import time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BENCHMARK_DIR = os.path.dirname(SCRIPT_DIR)
+WORKSPACE_DIR = os.environ.get(
+    "BENCHMARK_WORKSPACE_DIR", os.path.dirname(os.path.dirname(BENCHMARK_DIR)))
+RESULTS_DIR = os.environ.get(
+    "BENCHMARK_RESULTS_DIR", os.path.join(WORKSPACE_DIR, "results", "vector-benchmark"))
+DATASETS_DIR = os.environ.get("BENCHMARK_DATASETS_DIR", os.path.join(WORKSPACE_DIR, "datasets"))
 CHURN_SCRIPT = os.path.join(SCRIPT_DIR, "myscale-churn.py")
 DEFAULT_CLICKHOUSE_BIN = "/home/clickhouse/build/programs/clickhouse"
-DEFAULT_DATASET = os.path.join(BENCHMARK_DIR, "datasets", "downloads",
+DEFAULT_DATASET = os.path.join(DATASETS_DIR, "downloads",
                                "laion-1m-test-ip.hdf5")
 TEMP_CONFIG_NAME = "zz-ck-cache-bench.json"
 
@@ -386,7 +391,7 @@ def run_recall(args, level_settings):
     except subprocess.TimeoutExpired:
         return -1.0, "run.py 召回超时"
 
-    results_dir = os.path.join(BENCHMARK_DIR, "results", "json")
+    results_dir = os.path.join(RESULTS_DIR, "json")
     pattern = os.path.join(results_dir, args.engines + "-recall-only-*.json")
     candidates = [p for p in glob.glob(pattern) if os.path.getmtime(p) >= started]
     if not candidates:
@@ -566,7 +571,7 @@ def parse_args():
 
 def main():
     args = parse_args()
-    results_csv = os.path.join(BENCHMARK_DIR, "results", "csv")
+    results_csv = os.path.join(RESULTS_DIR, "csv")
     args.output = args.output or os.path.join(results_csv, "clickhouse-cache-bench.csv")
     args.log_dir = args.log_dir or os.path.join(results_csv, "ck-cache-bench-logs")
     os.makedirs(args.log_dir, exist_ok=True)

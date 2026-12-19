@@ -82,15 +82,19 @@ import time
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BENCH_DIR = os.path.dirname(SCRIPT_DIR)
 PROJECT_DIR = os.path.dirname(BENCH_DIR)
+WORKSPACE_DIR = os.environ.get(
+    "BENCHMARK_WORKSPACE_DIR", os.path.dirname(os.path.dirname(BENCH_DIR)))
+RESULTS_DIR = os.environ.get(
+    "BENCHMARK_RESULTS_DIR", os.path.join(WORKSPACE_DIR, "results", "vector-benchmark"))
+DATASETS_DIR = os.environ.get("BENCHMARK_DATASETS_DIR", os.path.join(WORKSPACE_DIR, "datasets"))
 CHURN_SCRIPT = os.path.join(SCRIPT_DIR, "myscale-churn.py")
 RUN_PY = os.path.join(BENCH_DIR, "run.py")
 CONFIG_DIR = os.path.join(BENCH_DIR, "configurations")
-JSON_DIR = os.path.join(BENCH_DIR, "results", "json")
+JSON_DIR = os.path.join(RESULTS_DIR, "json")
 DEFAULT_OUT = os.path.join(
-    os.path.dirname(SCRIPT_DIR), "results", "csv",
-    "myscale-cache-recall-under-load.csv")
+    RESULTS_DIR, "csv", "myscale-cache-recall-under-load.csv")
 DEFAULT_LOG_DIR = os.path.join(
-    os.path.dirname(SCRIPT_DIR), "results", "csv", "cache-recall-logs")
+    RESULTS_DIR, "csv", "cache-recall-logs")
 
 # 临时配置文件名: 必须排在 config.json 之后 (read_engine_configs 按文件名排序,
 # 同名配置后读到的覆盖先读到的), 这样 --engines 用的还是用户熟悉的实验名。
@@ -1150,7 +1154,7 @@ def build_parser():
                         "merge 推进会记入 QueryPlanCacheDataVersionAdvanceMerge 并参与核对")
     p.add_argument("--dataset", default="", help="覆盖 churn 用的 HDF5 路径")
     p.add_argument("--dataset-key", default="train")
-    p.add_argument("--datasets-dir", default=os.path.join(BENCH_DIR, "datasets"))
+    p.add_argument("--datasets-dir", default=DATASETS_DIR)
     p.add_argument("--no-dataset", action="store_true",
                    help="churn 用随机向量 (仅冒烟, 插回后表内容与快照不再等价)")
     p.add_argument("--dim", type=int, default=0, help="0=按表名推断")

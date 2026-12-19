@@ -24,15 +24,20 @@
 
 import gzip
 import json
+import os
+from pathlib import Path
 from sentence_transformers import SentenceTransformer
 
 # ------------------- 配置 -------------------
 model_name = "all-MiniLM-L6-v2"  # 输出 384 维（对应你配置里的 vector_size:384）
-corpus_input = "datasets/downloads/quora/corpus.jsonl.gz"
-queries_input = "datasets/downloads/quora/queries.jsonl.gz"
+_WORKSPACE_DIR = Path(os.environ.get("BENCHMARK_WORKSPACE_DIR", Path(__file__).resolve().parents[2]))
+_DATASETS_DIR = Path(os.environ.get("BENCHMARK_DATASETS_DIR", _WORKSPACE_DIR / "datasets"))
+_QUORA_DIR = _DATASETS_DIR / "downloads" / "quora"
+corpus_input = str(_QUORA_DIR / "corpus.jsonl.gz")
+queries_input = str(_QUORA_DIR / "queries.jsonl.gz")
 
-corpus_output = "datasets/downloads/quora/corpus_vectors.jsonl.gz"
-queries_output = "datasets/downloads/quora/queries_vectors.jsonl.gz"
+corpus_output = str(_QUORA_DIR / "corpus_vectors.jsonl.gz")
+queries_output = str(_QUORA_DIR / "queries_vectors.jsonl.gz")
 
 # 加载模型
 # 首次运行会从 Hugging Face 下载权重（需联网），之后使用本地缓存。

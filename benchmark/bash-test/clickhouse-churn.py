@@ -90,9 +90,16 @@ TABLE_BY_NO = {
         "path": "downloads/gist-960-euclidean.hdf5"},
 }
 
-# 默认数据集根目录: vector-benchmark/benchmark/datasets
-DEFAULT_DATASETS_DIR = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "datasets")
+# 默认数据集根目录: <workspace>/datasets（可通过 BENCHMARK_DATASETS_DIR 覆盖）
+DEFAULT_DATASETS_DIR = os.environ.get(
+    "BENCHMARK_DATASETS_DIR",
+    os.path.join(
+        os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        ),
+        "datasets",
+    ),
+)
 
 
 class Conn:

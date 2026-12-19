@@ -34,7 +34,7 @@ CH_DIST="${CH_DIST:-}"                  # Step 2 输入(空=按表自动匹配 d
 CH_CONFIRM="${CH_CONFIRM:-y}"           # Step 2.5 输入(默认继续)
 BENCH="${BENCH:-/home/vector-benchmark/benchmark/bash-test/clickhouse-benchmark.sh}"
 ANALYZE="${ANALYZE:-/home/vector-benchmark/benchmark/analyze_myscale_log.py}"
-RESULTS_DIR="${RESULTS_DIR:-/home/vector-benchmark/benchmark/results/csv}"
+RESULTS_DIR="${RESULTS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../results/csv" && pwd)}"
 PYTHON="${PYTHON:-$(command -v python || command -v python3)}"
 
 # 引擎相关路径: 时序日志 / 结果 CSV / 分析器 --db

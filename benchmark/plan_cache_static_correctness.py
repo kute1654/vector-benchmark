@@ -64,6 +64,11 @@
     # 换表/端口，或指定 SQL 字面量写法
     ... --host 127.0.0.1 --port 9000 --sql-type cast --top 10
 
+    # MyScale 全部 5 个数据集：6 种缓存状态 × 3 种 SQL 写法 × 多轮
+    /root/anaconda3/bin/python plan_cache_static_correctness.py \
+        --engine-type myscale --engines 'myscale-*' --queries 10000 \
+        --sql-types cast normal cast_array --rounds 1 --require-hits
+
 退出码：0 = 全部一致；1 = 存在不一致或执行失败；2 = 配置/连接等前置错误。
 """
 
@@ -83,6 +88,9 @@ from pathlib import Path
 
 # ---- 导入路径准备：与 run.py 一致，benchmark/ 与项目根都要可导入 ----
 _BENCHMARK_DIR = Path(__file__).resolve().parent
+
+_WORKSPACE_DIR = Path(os.environ.get("BENCHMARK_WORKSPACE_DIR", str(_BENCHMARK_DIR.parent.parent)))
+_RESULTS_DIR = Path(os.environ.get("BENCHMARK_RESULTS_DIR", str(_WORKSPACE_DIR / "results" / "vector-benchmark")))
 _PROJECT_DIR = _BENCHMARK_DIR.parent
 for _path in (str(_PROJECT_DIR), str(_BENCHMARK_DIR)):
     if _path not in sys.path:
@@ -92,7 +100,7 @@ from benchmark.cli_output import header, stage, step, warn  # noqa: E402
 from benchmark.config_read import read_dataset_config, read_engine_configs  # noqa: E402
 from benchmark.dataset import Dataset  # noqa: E402
 from engine.base_client.utils import intersect_precision  # noqa: E402
-from engine.clients.client_factory import ClientFactory  # noqa: E402
+from engine.clients.client_factory import ClientFactory, generate_table_name  # noqa: E402
 
 
 # 结果 CSV 的列；每行 = 一次测量（基准/某状态某轮/缓存键探测某组参数）
@@ -189,7 +197,7 @@ def csv_row(engine_name: str, engine: str, dataset_name: str, table: str, combo,
         "table": table,
         "top": combo[0],
         "ef_s": "" if combo[1] is None else combo[1],
-        "sql_type": sql_type if engine == "clickhouse" else "",
+        "sql_type": sql_type,
         "phase": phase,
         "cache_state": state_label,
         "vector_query_plan_cache": int(state_settings.get(CACHE_KEY_BY_ENGINE[engine], 0)),
@@ -336,6 +344,40 @@ def admin_query(admin, sql: str):
     if hasattr(admin, "query") and not hasattr(admin, "execute"):
         return admin.query(sql).result_rows
     return admin.execute(sql)
+
+
+def resolve_table_name(admin, engine: str, generated: str, dataset_config: dict) -> str:
+    """优先用 ClientFactory 生成的表名；不存在时回退到旧版无索引后缀的表名。
+
+    统一索引入表名后，新表名形如 ``Benchmark_768_1m_hnswflat_ef_c200_m32``，
+    但历史数据集表仍叫 ``Benchmark_768_1m``。静态正确性验证只读，不能因为
+    表名迁移而要求先重建数据；因此探测 system.tables，优先精确匹配，其次
+    回退到不带索引后缀的基础表名。
+    """
+    if admin is None:
+        return generated
+    try:
+        rows = admin_query(
+            admin,
+            "SELECT name FROM system.tables WHERE database = 'default'")
+        existing = {str(row[0]) for row in rows}
+    except Exception as exc:  # noqa: BLE001 - 探测失败时仍按生成表名执行
+        warn(f"查询 system.tables 失败，沿用生成表名 {generated}: {exc}")
+        return generated
+    if generated in existing:
+        return generated
+    legacy = generate_table_name(dataset_config, None, engine)
+    if legacy in existing:
+        step(f"表名回退: {generated} 不存在，使用已有表 {legacy}")
+        return legacy
+    suffix = generated[len(legacy):] if generated.startswith(legacy) else ""
+    if suffix:
+        candidates = sorted(name for name in existing
+                            if name.startswith(legacy) and name != legacy)
+        if len(candidates) == 1:
+            step(f"表名回退: 使用唯一匹配表 {candidates[0]}")
+            return candidates[0]
+    return generated
 
 
 def detect_time_column(admin):
@@ -644,19 +686,27 @@ def combo_label(top: int, ef_s) -> str:
     return "top%d-efs%s" % (top, "none" if ef_s is None else ef_s)
 
 
-def baseline_path(args, engine_name: str) -> str:
-    """基准 JSON 的默认路径（按实验名区分，避免不同表互相覆盖）。"""
+def baseline_path(args, engine_name: str, sql_type: str = None) -> str:
+    """基准 JSON 的默认路径（按实验名区分，避免不同表互相覆盖）。
+
+    同时扫描多个 SQL 类型时把 sql_type 也写进文件名，避免后一种写法覆盖前一种。
+    """
     safe = "".join(c if c.isalnum() or c in "-_." else "_" for c in engine_name)
-    return os.path.join(args.baseline_dir, "plan-cache-baseline-%s.json" % safe)
+    stem = "plan-cache-baseline-%s" % safe
+    if sql_type and getattr(args, "sql_types", None):
+        safe_type = "".join(c if c.isalnum() or c in "-_." else "_" for c in sql_type)
+        stem += "-sql-%s" % safe_type
+    return os.path.join(args.baseline_dir, stem + ".json")
 
 
-def baseline_file_for(args, engine_name: str, combo, multi: bool) -> str:
+def baseline_file_for(args, engine_name: str, combo, multi: bool,
+                      sql_type: str = None) -> str:
     """单个 (top, ef_s) 组合的基准文件路径。
 
     多个组合时必须各存一份：``top`` 直接决定 LIMIT，换 top 结果本来就不同，
     只有同参数下的缓存开/关才能逐行比较。
     """
-    base = args.baseline or baseline_path(args, engine_name)
+    base = args.baseline or baseline_path(args, engine_name, sql_type)
     if not multi:
         return base
     root, ext = os.path.splitext(base)
@@ -687,14 +737,14 @@ def load_baseline(path: str):
 # ---------------------------------------------------------------------------
 
 def run_target(engine_name: str, engine_config: dict, dataset_name: str,
-               dataset_config: dict, args) -> int:
+               dataset_config: dict, args, sql_type: str = None) -> int:
     """对一个实验配置执行"基准 + N 轮缓存比对"，返回该实验的失败数。"""
     engine = str(engine_config.get("engine", "") or "").lower()
     if engine not in CACHE_KEY_BY_ENGINE:
         warn(f"不支持的引擎类型 {engine!r}，跳过 {engine_name}")
         return 0
 
-    header(f"EXPERIMENT: {engine_name}")
+    header(f"EXPERIMENT: {engine_name}" + (" | sql_type=%s" % sql_type if sql_type else ""))
     conn = resolve_connection(engine_config, args)
 
     # ---- 用 run.py 同一条链路得到表名/检索参数/数据集读取器 ----
@@ -716,9 +766,16 @@ def run_target(engine_name: str, engine_config: dict, dataset_name: str,
     searcher_cls = searcher.__class__
     connection_params = dict(searcher.connection_params)
     table = str(connection_params.get("table", ""))
+    admin = open_admin(connection_params)
+    time_column = detect_time_column(admin)
     if args.table:
         connection_params["table"] = args.table
         table = args.table
+    else:
+        resolved = resolve_table_name(admin, engine, table, dataset_config)
+        if resolved != table:
+            connection_params["table"] = resolved
+            table = resolved
 
     dataset = Dataset(dataset_config)
     dataset.download()
@@ -754,11 +811,11 @@ def run_target(engine_name: str, engine_config: dict, dataset_name: str,
             if combo not in combos:
                 combos.append(combo)
 
-    sql_type = args.sql_type or str((upload_params.get("sql_type") or ["cast_array"])[0])
-    if engine == "clickhouse":
-        # CK 的 searcher 从 search_params 顶层读 sql_type；配置里它写在
-        # upload_params.sql_type（run.py 的 CK 分支运行时才注入），这里补齐。
-        base_search_params["sql_type"] = sql_type
+    sql_type = sql_type or args.sql_type or str(
+        (upload_params.get("sql_type") or ["cast_array"])[0])
+    # 两个引擎的 searcher 都从 search_params["sql_type"] 读取字面量写法；
+    # MyScale 侧 config 里的 sql_type 在 upload_params 中，需要同样注入。
+    base_search_params["sql_type"] = sql_type
 
     # 6 种缓存状态（vector_query_plan_cache 0/1/2 × enable_vector_rewrite 0/1），
     # 第一项 vqpc0_rewrite0 是基准状态（缓存关），其余都要与它逐条比对。
@@ -776,15 +833,29 @@ def run_target(engine_name: str, engine_config: dict, dataset_name: str,
 
     digest = query_digest(queries)
     step(f"table={table} host={conn['host']}:{conn['port']} distance={dataset.config.distance} "
-         f"sql_type={sql_type if engine == 'clickhouse' else '-'}")
+         f"sql_type={sql_type}")
     step(f"查询 {len(queries)} 条 (确定性顺序取 h5 test 前 N 条, sha1={digest[:16]}…)")
     step("缓存状态(%d 种): %s" % (len(states), ", ".join(label for label, _ in states)))
     step("检索参数组合(%d 组): %s"
          % (len(combos), ", ".join(combo_label(*c) for c in combos)))
     multi_combo = len(combos) > 1
 
-    admin = open_admin(connection_params)
-    time_column = detect_time_column(admin)
+    # 预热：MyScale 的向量索引段在 Built 后仍需加载进内存；先用基准参数跑
+    # 少量查询，避免第一遍基准把"索引加载/页缓存冷启动"误判为结果差异。
+    if args.warmup > 0:
+        warmup_count = min(args.warmup, len(queries))
+        warmup_params = search_params_with(baseline_settings, combos[0])
+        started = time.perf_counter()
+        try:
+            searcher_cls.init_client(
+                conn["host"], dataset.config.distance, connection_params, warmup_params)
+            for query in queries[:warmup_count]:
+                searcher_cls.search_one(
+                    query.vector, query.meta_conditions, combos[0][0],
+                    dataset.config.schema, query)
+        finally:
+            close_thread_client(searcher_cls)
+        step("索引预热 %d 条查询: %.3fs" % (warmup_count, time.perf_counter() - started))
 
     # ---- 阶段 A：关闭计划缓存，为每组 (top, ef_s) 各产出一份基准 ----
     stage("BASELINE (plan cache OFF)")
@@ -794,7 +865,7 @@ def run_target(engine_name: str, engine_config: dict, dataset_name: str,
         top, ef_s = combo
         baseline_metrics = None
         baseline_recall = -1.0
-        path = baseline_file_for(args, engine_name, combo, multi_combo)
+        path = baseline_file_for(args, engine_name, combo, multi_combo, sql_type)
         meta = {
             "engine": engine,
             "experiment": engine_name,
@@ -805,7 +876,7 @@ def run_target(engine_name: str, engine_config: dict, dataset_name: str,
             "distance": str(dataset.config.distance),
             "top": int(top),
             "ef_s": ef_s,
-            "sql_type": sql_type if engine == "clickhouse" else "",
+            "sql_type": sql_type,
             "queries_sha1": digest,
             "cache_states": [label for label, _ in states],
         }
@@ -825,7 +896,7 @@ def run_target(engine_name: str, engine_config: dict, dataset_name: str,
                 mismatch.append("top")
             if old_meta.get("ef_s") != ef_s:
                 mismatch.append("ef_s")
-            if engine == "clickhouse" and old_meta.get("sql_type") != sql_type:
+            if old_meta.get("sql_type") != sql_type:
                 mismatch.append("sql_type")
             if mismatch:
                 warn("已有基准与本次参数不一致（%s），重新生成基准" % "、".join(mismatch))
@@ -899,7 +970,7 @@ def run_target(engine_name: str, engine_config: dict, dataset_name: str,
             state_events = {name: 0 for name in PLAN_EVENTS}
             state_qps = []
             state_mean_ms = []
-            state_recall = -1.0
+            state_recalls = []
 
             for round_index in range(1, args.rounds + 1):
                 stage("%s | %s ROUND %d/%d (%s=%d, enable_vector_rewrite=%d)"
@@ -926,7 +997,8 @@ def run_target(engine_name: str, engine_config: dict, dataset_name: str,
                 recall = mean_recall(results, queries, top)
                 state_qps.append(metrics["qps"])
                 state_mean_ms.append(metrics["mean_ms"])
-                state_recall = recall
+                if recall is not None and recall >= 0:
+                    state_recalls.append(recall)
                 step("本轮 %.2fs, %s; %s"
                      % (finished - started, format_stats(events),
                         _metrics_line(metrics, recall)))
@@ -958,7 +1030,8 @@ def run_target(engine_name: str, engine_config: dict, dataset_name: str,
                             "FAIL" if state_failures else "PASS",
                             (sum(state_qps) / len(state_qps)) if state_qps else 0.0,
                             (sum(state_mean_ms) / len(state_mean_ms)) if state_mean_ms else 0.0,
-                            state_recall))
+                            (sum(state_recalls) / len(state_recalls))
+                            if state_recalls else -1.0))
 
     # ---- 阶段 C：缓存键探测（分别只改 top / 只改 ef_s，判断是否命中同一条缓存）----
     probe_rows = []
@@ -1022,8 +1095,8 @@ def run_target(engine_name: str, engine_config: dict, dataset_name: str,
     # ---- 汇总表：每个参数组一张，每种状态一行 ----
     for combo in combos:
         top, ef_s = combo
-        header("SUMMARY %s（%d 种状态 × %d 轮）"
-               % (combo_label(top, ef_s), len(states), args.rounds))
+        header("SUMMARY sql_type=%s %s（%d 种状态 × %d 轮）"
+               % (sql_type, combo_label(top, ef_s), len(states), args.rounds))
         print("%-18s %-6s %-8s %-9s %-9s %-8s %s"
               % ("cache_state", "结果", "失败轮数", "qps", "mean_ms", "recall", "缓存事件合计"))
         print("-" * 150)
@@ -1060,8 +1133,9 @@ def run_target(engine_name: str, engine_config: dict, dataset_name: str,
         detail = ", ".join("%s/%s(%d 轮)" % item for item in zero_hit_states)
         warn(f"{engine_name}: 以下参数组/状态计划缓存未命中任何一次: {detail}；"
              f"结果一致只能说明这些状态没走缓存（如需强制校验请加 --require-hits）")
-    step(f"{engine_name}: {len(combos)} 组参数 × {len(states) - 1} 个缓存状态 × "
-         f"{args.rounds} 轮全部与基准一致，静态索引下计划缓存结果正确")
+    step(f"{engine_name} [sql_type={sql_type}]: {len(combos)} 组参数 × "
+         f"{len(states) - 1} 个缓存状态 × {args.rounds} 轮全部与基准一致，"
+         f"静态索引下计划缓存结果正确")
     step(f"结果 CSV: {args.output}")
     return 0
 
@@ -1098,17 +1172,22 @@ def parse_args(argv=None):
     parser.add_argument("--no-probe", dest="probe_cache_key", action="store_false",
                         help="关闭 top/ef_s 的缓存键探测（多组参数时默认开启）")
     parser.add_argument("--sql-type", default=None,
-                        help="ClickHouse 查询向量字面量写法；默认取 upload_params.sql_type[0]")
+                        help="单个 SQL 向量字面量写法；默认取 upload_params.sql_type[0]")
+    parser.add_argument("--sql-types", nargs="+", default=None,
+                        help="多个 SQL 向量字面量写法，如 --sql-types cast normal cast_array；"
+                             "每种写法各自跑一遍全部缓存状态并与各自基准比对")
     parser.add_argument("--rounds", type=int, default=5,
                         help="每种缓存状态重复比对的轮数（共 6 种状态：vqpc 0/1/2 × rewrite 0/1）")
+    parser.add_argument("--warmup", type=int, default=1,
+                        help="基准阶段前用基准参数预热的查询条数（加载向量索引/页缓存，0=关闭）")
     parser.add_argument("--baseline-rounds", type=int, default=2,
                         help="关缓存基准跑几遍（>=2 时先验证无缓存结果可复现）")
     parser.add_argument("--float-tol", type=float, default=0.0,
                         help="距离比较容差；0=要求完全相等")
     parser.add_argument("--baseline", default=None, help="基准 JSON 路径（默认 results/json/ 下按实验名）")
-    parser.add_argument("--baseline-dir", default=str(_BENCHMARK_DIR / "results" / "json"))
+    parser.add_argument("--baseline-dir", default=str(_RESULTS_DIR / "json"))
     parser.add_argument("--output",
-                        default=str(_BENCHMARK_DIR / "results" / "csv"
+                        default=str(_RESULTS_DIR / "csv"
                                     / "plan-cache-correctness.csv"),
                         help="结果 CSV（追加写；每行一次测量，含 QPS/延迟/召回/命中率）")
     parser.add_argument("--reuse-baseline", action="store_true",
@@ -1146,6 +1225,17 @@ def select_targets(args) -> list:
     return targets
 
 
+def resolve_sql_types(args, engine_config: dict) -> list:
+    """确定本次要扫描的 SQL 向量字面量写法列表。"""
+    if args.sql_types:
+        return list(args.sql_types)
+    if args.sql_type:
+        return [args.sql_type]
+    upload_params = engine_config.get("upload_params") or {}
+    values = upload_params.get("sql_type") or ["cast_array"]
+    return [str(values[0])]
+
+
 def main(argv=None) -> int:
     args = parse_args(argv)
     targets = select_targets(args)
@@ -1157,14 +1247,16 @@ def main(argv=None) -> int:
     step("待验证实验: %s" % ", ".join(name for name, *_ in targets))
     failures = 0
     for name, config, dataset_name, dataset_config in targets:
-        try:
-            failures += run_target(name, config, dataset_name, dataset_config, args)
-        except SystemExit:
-            raise
-        except Exception as exc:  # noqa: BLE001 - 一个实验失败不影响其它实验
-            print("[ERROR] %s 执行失败: %s: %s" % (name, type(exc).__name__, exc),
-                  file=sys.stderr)
-            failures += 1
+        for sql_type in resolve_sql_types(args, config):
+            try:
+                failures += run_target(name, config, dataset_name, dataset_config,
+                                       args, sql_type=sql_type)
+            except SystemExit:
+                raise
+            except Exception as exc:  # noqa: BLE001 - 一个实验失败不影响其它实验
+                print("[ERROR] %s [sql_type=%s] 执行失败: %s: %s"
+                      % (name, sql_type, type(exc).__name__, exc), file=sys.stderr)
+                failures += 1
 
     if failures:
         print("\n[ERROR] 查询计划缓存正确性验证失败（%d 处不一致/失败）" % failures, file=sys.stderr)

@@ -21,7 +21,7 @@ import os
 from datetime import datetime
 from typing import List
 
-from benchmark import ROOT_DIR
+from benchmark import RESULTS_DIR
 from benchmark.cli_output import compact_kv, stage, step, warn
 from benchmark.dataset import Dataset
 from engine.base_client.configure import BaseConfigurator
@@ -29,12 +29,11 @@ from engine.base_client.search import BaseSearcher
 from engine.base_client.upload import BaseUploader
 from engine.base_client.utils import get_mem_available_bytes, format_bytes
 
-RESULTS_DIR = ROOT_DIR / "results"
-RESULTS_DIR.mkdir(exist_ok=True)
+RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 JSON_DIR = RESULTS_DIR / "json"
-JSON_DIR.mkdir(exist_ok=True)
+JSON_DIR.mkdir(parents=True, exist_ok=True)
 CSV_DIR = RESULTS_DIR / "csv"
-CSV_DIR.mkdir(exist_ok=True)
+CSV_DIR.mkdir(parents=True, exist_ok=True)
 CSV_RESULTS_FILE = CSV_DIR / "benchmark_results.csv"
 # ClickHouse writes to its own CSV (different column schema than MyScale)
 CLICKHOUSE_CSV_FILE = CSV_DIR / "clickhouse_benchmark_results.csv"

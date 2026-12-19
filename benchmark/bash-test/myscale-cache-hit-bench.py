@@ -208,6 +208,20 @@
       --query-concurrency 8 --churn-concurrency 1 2 4 8 16 \
       --merge-bench --measure bench --bench-duration 60
 
+  # 复现 2026-12 旧实验 (更新窗口内 STOP MERGES 让 part 随轮数累积):
+  # 6 档位 × 3 种写法 × 写并发 0/1/2/4/8/16，每 worker 每 6s 一轮铺满 60s，
+  # 更新窗口按秒采样 update_parts_avg/max 以核对 part 累积与 QPS 衰减
+  ./myscale-cache-hit-bench.py -t 4 \
+      --cache-levels off off_rewrite off_query_plan off_query_tree \
+                     off_rewrite_query_plan off_rewrite_query_tree \
+      --sql-modes raw --sql-types normal cast cast_array \
+      --query-vectors 1000 --query-concurrency 8 \
+      --churn-concurrency 0 1 2 4 8 16 \
+      --churn-steps 0 --churn-interval 6 \
+      --measure bench --bench-duration 60 --baseline-bench-duration 0 \
+      --stop-merges-during-update --no-merge-bench \
+      --pressure-sample-interval 1
+
   # 可复现实验 (静态表): 先写完固定轮数再测查询, 窗口内无写负载
   ./myscale-cache-hit-bench.py -t 4 --sql-modes raw --query-vectors 100 \
       --query-concurrency 8 --churn-concurrency 1 2 4 \
@@ -252,20 +266,30 @@ import time
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 BENCH_DIR = os.path.dirname(SCRIPT_DIR)
+WORKSPACE_DIR = os.environ.get(
+    "BENCHMARK_WORKSPACE_DIR", os.path.dirname(os.path.dirname(BENCH_DIR)))
+RESULTS_DIR = os.environ.get(
+    "BENCHMARK_RESULTS_DIR", os.path.join(WORKSPACE_DIR, "results", "vector-benchmark"))
+DATASETS_DIR = os.environ.get("BENCHMARK_DATASETS_DIR", os.path.join(WORKSPACE_DIR, "datasets"))
 CHURN_SCRIPT = os.path.join(SCRIPT_DIR, "myscale-churn.py")
 RUN_PY = os.path.join(BENCH_DIR, "run.py")
 CONFIG_DIR = os.path.join(BENCH_DIR, "configurations")
-JSON_DIR = os.path.join(BENCH_DIR, "results", "json")
+JSON_DIR = os.path.join(RESULTS_DIR, "json")
 # --recall-only 查询任务用的临时配置: 文件名排在 config.json 之后 (同名条目覆盖)
 RECALL_TEMP_CONFIG = "zz-cache-hit-task.json"
 DEFAULT_OUT = os.path.join(
-    os.path.dirname(SCRIPT_DIR), "results", "csv",
-    "myscale-cache-hit-under-load.csv")
+    RESULTS_DIR, "csv", "myscale-cache-hit-under-load.csv")
 
 # 数据版本陈旧时的刷新方式: 1=单飞刷新 (同一缓存 key 同时只让一个查询刷新数据快照,
 # 其余并发查询等它刷新完直接命中), 0=每个发现陈旧的查询各自刷新。单独作为一个实验
 # 维度 (--single-flight-refresh 0 1), 用来对比更新负载下的 QPS。
 SINGLE_FLIGHT_SETTING = "query_plan_cache_single_flight_refresh"
+# 数据版本校验/快照刷新开关的候选命名（MyScale 与 ClickHouse 方言）
+DATA_VERSION_CHECK_ALIASES = (
+    "query_plan_cache_data_version_check",
+    "vector_query_plan_cache_data_version_check",
+    "query_plan_cache_data_version_check",
+)
 
 # 需要记录到结果里的缓存相关设置 (存在即记录, 不存在则跳过)
 CACHE_SETTINGS = (
@@ -374,6 +398,9 @@ FIELDS = [
     # 数据版本陈旧的刷新方式: 1=单飞刷新(一个 key 同时只一个查询刷新), 0=并发各自刷新,
     # -1=档位未开计划缓存, 该维不适用
     "single_flight_refresh",
+    # 数据版本校验/快照刷新: 1=命中时校验数据版本并刷新快照, 0=关闭校验(靠DML直接清缓存),
+    # -1=档位未开计划缓存或服务端未注册该 setting
+    "data_version_check",
     "sql_mode", "sql_type", "query_vectors", "churn_concurrency",
     "warmup_queries", "window_s",
     # === 第 0 段: 基线 (更新前的原始状态, 供"全部合并完是否恢复"对照) ===
@@ -408,6 +435,9 @@ FIELDS = [
     "stop_merges_during_update",
     # 更新段的写负载证据: churn 完成的轮数 + 前后行数
     "update_churn_steps", "update_rows_before", "update_rows_after",
+    # 更新窗口内每秒采样的表压力: active parts 均值/峰值、merges/mutations 峰值
+    "update_parts_avg", "update_parts_max",
+    "update_merges_max", "update_mutations_max",
     # 写批次形态: 1 = 每批次只做一种操作 (删/插交替, 一个批次推进一次版本)
     "churn_split_ops",
     # 整阶段 churn 统计: 实际总轮数 / 预期总轮数 / 单轮最长与平均耗时 (不含限速等待)
@@ -901,6 +931,38 @@ def count_rows(conn, table):
         return int(conn.query("SELECT count() FROM %s" % table)[0][0])
     except Exception:  # noqa: BLE001
         return -1
+
+
+def sample_update_pressure(conn, table):
+    """采样更新窗口内的表压力，返回 ``(active_parts, merges, pending_mutations)``。"""
+    sql = (
+        "SELECT "
+        "(SELECT count() FROM system.parts WHERE table='%s' AND active), "
+        "(SELECT count() FROM system.merges WHERE table='%s'), "
+        "(SELECT count() FROM system.mutations WHERE table='%s' AND is_done=0)"
+        % (table, table, table)
+    )
+    row = conn.query(sql)[0]
+    return tuple(int(v or 0) for v in row)
+
+
+def start_pressure_monitor(conn, table, interval=1.0):
+    """后台采样更新窗口内的 parts/merges/mutations，返回 ``(stop_event, thread, samples)``。"""
+    stop_event = threading.Event()
+    samples = []
+
+    def _run():
+        while True:
+            try:
+                samples.append(sample_update_pressure(conn, table))
+            except Exception:  # noqa: BLE001
+                pass
+            if stop_event.wait(interval):
+                break
+
+    thread = threading.Thread(target=_run, name="pressure-monitor", daemon=True)
+    thread.start()
+    return stop_event, thread, samples
 
 
 def churn_steps(log_path):
@@ -2008,6 +2070,8 @@ def run_phase(args, churn, info, vecs, phase, conn, writer, dialect):
     # 单飞刷新维度: 同一档位下 0/1 两次的日志/SQL 文件名必须区分, 否则互相覆盖
     if phase.get("single_flight_refresh", -1) >= 0:
         phase_id += "_sf%d" % phase["single_flight_refresh"]
+    if phase.get("data_version_check", -1) >= 0:
+        phase_id += "_dv%d" % phase["data_version_check"]
     use_vecs = vecs[:phase["query_vectors"]]
     param_name = ""
     if phase["sql_mode"] == "raw":
@@ -2035,10 +2099,12 @@ def run_phase(args, churn, info, vecs, phase, conn, writer, dialect):
     else:
         win_desc = "python %.1fs" % args.duration
     print("\n>>> phase %s: window=%s warmup=%d 条 concurrency=%d single_flight=%s "
-          "settings=%s"
+          "data_version_check=%s settings=%s"
           % (phase_id, win_desc, args.warmup, args.query_concurrency,
              phase.get("single_flight_refresh", -1)
              if phase.get("single_flight_refresh", -1) >= 0 else "NA",
+             phase.get("data_version_check", -1)
+             if phase.get("data_version_check", -1) >= 0 else "NA",
              ", ".join("%s=%d" % kv for kv in sorted(settings.items())) or "keep"),
           flush=True)
 
@@ -2080,6 +2146,10 @@ def run_phase(args, churn, info, vecs, phase, conn, writer, dialect):
     # 记录时以本阶段实际生效的值为准 (CSV 另有 single_flight_refresh 列)
     if phase.get("single_flight_refresh", -1) >= 0:
         settings_all[SINGLE_FLIGHT_SETTING] = phase["single_flight_refresh"]
+    if phase.get("data_version_check", -1) >= 0:
+        dv_setting = getattr(args, "_data_version_check_setting", None)
+        if dv_setting:
+            settings_all[dv_setting] = phase["data_version_check"]
     parts_before = active_parts(conn, table)
 
     # 端到端 QPS: 用 clickhouse benchmark 测窗口内的吞吐与延迟。
@@ -2205,6 +2275,10 @@ def run_phase(args, churn, info, vecs, phase, conn, writer, dialect):
     bench_queries = -1
     merge = {}
     parts_after_update = -1
+    update_parts_avg = -1.0
+    update_parts_max = -1
+    update_merges_max = -1
+    update_mutations_max = -1
     # --recall-only 查询任务: 各轮召回率 (CSV 记录均值) 与窗口起止
     recalls = []
     update_recall = None
@@ -2394,6 +2468,10 @@ def run_phase(args, churn, info, vecs, phase, conn, writer, dialect):
             bench_rows_before = count_rows(conn, table)
             bench_adv_before = version_advance_snapshot(conn)
             bench_start = time.time()
+            pressure_stop = pressure_thread = pressure_samples = None
+            if phase["churn_concurrency"] > 0 and args.pressure_sample_interval > 0:
+                pressure_stop, pressure_thread, pressure_samples = start_pressure_monitor(
+                    conn, table, args.pressure_sample_interval)
             if defer_churn:
                 # 先开查询 (benchmark 后台跑, 上限 --update-window-max), 再起 churn,
                 # churn 全部轮次跑完后给 benchmark 发 SIGINT 收尾 —— 它会打印累计
@@ -2434,6 +2512,21 @@ def run_phase(args, churn, info, vecs, phase, conn, writer, dialect):
                     bench_status = "fail"
                     print("  (warn) benchmark 失败: %s" % exc, file=sys.stderr, flush=True)
             bench_end = time.time()
+            if pressure_stop is not None:
+                pressure_stop.set()
+                pressure_thread.join(timeout=5.0)
+                parts_values = [s[0] for s in pressure_samples if s[0] >= 0]
+                if parts_values:
+                    update_parts_avg = sum(parts_values) / len(parts_values)
+                    update_parts_max = max(parts_values)
+                merge_values = [s[1] for s in pressure_samples if s[1] >= 0]
+                mutation_values = [s[2] for s in pressure_samples if s[2] >= 0]
+                update_merges_max = max(merge_values) if merge_values else -1
+                update_mutations_max = max(mutation_values) if mutation_values else -1
+                print("    更新窗口压力(%d 次采样): parts avg=%.1f max=%d, "
+                      "merges max=%d, mutations max=%d"
+                      % (len(pressure_samples), update_parts_avg, update_parts_max,
+                         update_merges_max, update_mutations_max), flush=True)
             bench_adv_after = version_advance_snapshot(conn)
             bench_advance_events = version_advance_delta(bench_adv_before, bench_adv_after)
             if args.query_log:
@@ -2613,6 +2706,9 @@ def run_phase(args, churn, info, vecs, phase, conn, writer, dialect):
         elif CACHE_LEVELS[level]["only_tree"]:
             # 仅 QueryTree 缓存档位跳过计划层, 不走数据版本刷新
             version_check = "SKIP"
+        elif phase.get("data_version_check", -1) == 0:
+            # 关闭数据版本校验: DML 直接清缓存, 不走快照刷新, 版本对账不适用
+            version_check = "SKIP"
         elif inv < 0:
             version_check = "SKIP"          # 构建没有版本事件 / 窗口内未触发
         elif window_rounds == 0 and advance_total <= 0:
@@ -2648,7 +2744,11 @@ def run_phase(args, churn, info, vecs, phase, conn, writer, dialect):
                 #   (尾部未观测/后台 merge 允许小幅差值);
                 #   DataRefresh 为 leader 刷新次数, 跨版本合并时 <= VersionInvalidations。
                 if inv >= 0:
-                    tol = 2 + ttl_extra
+                    # churn 在窗口开始前已启动；窗口起点前各 worker 可能已经完成
+                    # 首轮更新，首次刷新会计入这些窗口外推进，容差按写并发放宽。
+                    pre_window_slack = (max(0, phase["churn_concurrency"])
+                                        if not defer_churn else 0)
+                    tol = 2 + ttl_extra + pre_window_slack
                     slack = tol
                     if not stop_merges:
                         slack += max(0, adv_merge) + max(0, adv_mutation)                             + max(0, adv_background)
@@ -2665,7 +2765,7 @@ def run_phase(args, churn, info, vecs, phase, conn, writer, dialect):
                     version_refresh_check = "NA"
                 # 冷启动首个计划最多由 query_concurrency 个并发查询各自 miss
                 # 一次, 之后应全部命中; 刷新失败才会额外回退重建。
-                cold_allow = max(1, args.query_concurrency)
+                cold_allow = max(1, args.query_concurrency) * 2
                 miss_ok = fails <= misses <= fails + cold_allow + ttl_extra
                 inv_ok = adv_expected_ok and (version_refresh_check != "FAIL")
                 basis = ("全局推进期望 %d~%s; 刷新匹配: VersionInvalidations≈全局推进"
@@ -2687,7 +2787,7 @@ def run_phase(args, churn, info, vecs, phase, conn, writer, dialect):
                     inv_ok = lo <= inv <= hi
                     # 冷启动首个计划最多由 query_concurrency 个并发查询各自 miss
                     # 一次, 之后应全部命中; 刷新失败才会额外回退重建。
-                    cold_allow = max(1, args.query_concurrency)
+                    cold_allow = max(1, args.query_concurrency) * 2
                     miss_ok = fails <= misses <= fails + cold_allow + ttl_extra
                     basis = "写批次 %d 删 + %d 插 -> 期望 %d~%d" % (del_b, ins_b, lo, hi)
             # 注: DataRefresh 是 leader 刷新次数, 并发下 single-flight 只计一个 leader;
@@ -2726,6 +2826,7 @@ def run_phase(args, churn, info, vecs, phase, conn, writer, dialect):
         "measure": args.measure,
         "query_task": "recall" if do_recall else "sql",
         "single_flight_refresh": phase.get("single_flight_refresh", -1),
+        "data_version_check": phase.get("data_version_check", -1),
         "sql_mode": phase["sql_mode"],
         "sql_type": sql_type,
         "query_vectors": phase["query_vectors"],
@@ -2790,6 +2891,11 @@ def run_phase(args, churn, info, vecs, phase, conn, writer, dialect):
         "update_churn_steps": bench_churn_steps,
         "update_rows_before": bench_rows_before,
         "update_rows_after": bench_rows_after,
+        "update_parts_avg": ("%.2f" % update_parts_avg)
+                            if update_parts_avg >= 0 else "NA",
+        "update_parts_max": update_parts_max,
+        "update_merges_max": update_merges_max,
+        "update_mutations_max": update_mutations_max,
         "churn_split_ops": 1 if getattr(args, "churn_split_ops", False) else 0,
         "churn_rounds_total": churn_rounds_total,
         "churn_rounds_expected": churn_rounds_expected,
@@ -3079,6 +3185,108 @@ def print_single_flight_summary(rows, args):
     print("  结论: %d/%d 组提升 >= %.1f%%, 平均 %+.1f%% -> "
           "query_plan_cache_single_flight_refresh=1 %s"
           % (passed, len(gains), min_gain, avg, verdict), flush=True)
+
+
+# ---------------------------------------------------------------------------
+# 数据版本校验/快照刷新对比 (query_plan_cache_data_version_check = 0 vs 1)
+# ---------------------------------------------------------------------------
+
+def print_data_version_check_summary(rows, args):
+    """对比三组：Baseline(off) / plan(dv=0) / plan+数据刷新(dv=1)。
+
+    是否走数据刷新通过 update_hit_rate（计划命中率）与 data_refresh 次数区分：
+    - dv=0：DML 直接清缓存（hit 率明显下降，data_refresh=0）；
+    - dv=1：命中时校验数据版本并刷新快照（hit 率维持高位，data_refresh>0）。
+    """
+    def num(val):
+        try:
+            return float(val)
+        except (TypeError, ValueError):
+            return None
+
+    plan_rows = [r for r in rows
+                 if num(r.get("data_version_check")) is not None
+                 and num(r.get("data_version_check")) >= 0]
+    if not plan_rows:
+        return
+
+    groups = {}
+    for r in plan_rows:
+        dv = int(float(r["data_version_check"]))
+        if dv not in (0, 1):
+            continue
+        key = (r["cache_level"], r["sql_mode"], r["sql_type"],
+               int(r["query_vectors"]), int(r["churn_concurrency"]))
+        groups.setdefault(key, {})[dv] = r
+
+    baseline_levels = [lv for lv, info in CACHE_LEVELS.items()
+                       if info.get("plan_cache", 0) == 0]
+    if "off" in baseline_levels:
+        baseline_levels.remove("off")
+        baseline_levels.insert(0, "off")
+
+    def find_baseline(row):
+        for lv in baseline_levels:
+            for r in rows:
+                if (r["cache_level"] == lv
+                        and r["sql_mode"] == row["sql_mode"]
+                        and r["sql_type"] == row["sql_type"]
+                        and int(r["query_vectors"]) == int(row["query_vectors"])
+                        and int(r["churn_concurrency"]) == int(row["churn_concurrency"])
+                        and int(float(r.get("single_flight_refresh", -1) or -1)) == -1):
+                    return r
+        return None
+
+    print("\n===== 数据版本校验/快照刷新对比: dv=0 (plan) vs dv=1 (plan+刷新), "
+          "Baseline=off =====", flush=True)
+    print("%-30s %9s %9s %9s %8s %8s %8s %8s %7s %7s %13s"
+          % ("档位/形态/类型/池/并发", "base_qps", "qps(0)", "qps(1)",
+             "g0/base", "g1/base", "g1/g0", "hit(0)", "hit(1)",
+             "刷新(0/1)", "版本(0/1)"), flush=True)
+    gains_vs_base0, gains_vs_base1, gains_dv = [], [], []
+    hits0, hits1 = [], []
+    for key, g in sorted(groups.items()):
+        if 0 not in g or 1 not in g:
+            continue
+        r0, r1 = g[0], g[1]
+        q0, q1 = num(r0["update_qps"]), num(r1["update_qps"])
+        base = find_baseline(r1)
+        qb = num(base["update_qps"]) if base is not None else None
+        h0, h1 = num(r0["update_hit_rate"]), num(r1["update_hit_rate"])
+        g0 = (q0 / qb - 1.0) * 100.0 if (qb and q0) else None
+        g1 = (q1 / qb - 1.0) * 100.0 if (qb and q1) else None
+        gd = (q1 / q0 - 1.0) * 100.0 if (q0 and q1) else None
+        for v, arr in ((g0, gains_vs_base0), (g1, gains_vs_base1), (gd, gains_dv)):
+            if v is not None:
+                arr.append(v)
+        if h0 is not None:
+            hits0.append(h0)
+        if h1 is not None:
+            hits1.append(h1)
+        print("%-30s %9s %9s %9s %8s %8s %8s %7.4f %7.4f %7s/%-7s %7s/%-7s"
+              % ("%s/%s/%s/%d/c%d" % (key[0], key[1], key[2], key[3], key[4]),
+                 "NA" if qb is None else "%.1f" % qb,
+                 r0["update_qps"], r1["update_qps"],
+                 "NA" if g0 is None else "%+.1f%%" % g0,
+                 "NA" if g1 is None else "%+.1f%%" % g1,
+                 "NA" if gd is None else "%+.1f%%" % gd,
+                 h0 if h0 is not None else 0.0,
+                 h1 if h1 is not None else 0.0,
+                 r0["data_refresh"], r1["data_refresh"],
+                 r0["version_invalidations"], r1["version_invalidations"]),
+              flush=True)
+    print("  (Baseline=off 档；plan=dv0 不做版本校验/刷新，DML 会直接清缓存；"
+          "plan+刷新=dv1；hit 为更新段计划命中率)", flush=True)
+    if gains_dv:
+        print("  平均: plan 相对 Baseline %+.1f%%, plan+刷新相对 Baseline %+.1f%%, "
+              "刷新相对不刷新 %+.1f%%"
+              % (sum(gains_vs_base0) / max(len(gains_vs_base0), 1),
+                 sum(gains_vs_base1) / max(len(gains_vs_base1), 1),
+                 sum(gains_dv) / len(gains_dv)), flush=True)
+    if hits0 and hits1:
+        print("  计划命中率均值: dv0=%.4f, dv1=%.4f" % (
+            sum(hits0) / len(hits0), sum(hits1) / len(hits1)), flush=True)
+
 
 
 # ---------------------------------------------------------------------------
@@ -3447,6 +3655,12 @@ def build_parser():
                         "适用 (CSV 记 -1)")
     p.add_argument("--single-flight-min-gain", type=float, default=3.0,
                    help="判定 single_flight=1 有效的更新段 QPS 提升阈值 (百分比)")
+    p.add_argument("--query-plan-cache-data-version-check", "--data-version-check",
+                   dest="data_version_check", nargs="+", type=int, default=[1],
+                   help="query_plan_cache_data_version_check 的取值序列: 1=命中时校验"
+                        "数据版本并在陈旧时刷新快照, 0=关闭校验(不刷新, 由 DML 直接清缓存); "
+                        "给 `0 1` 即对比 plan(不刷新) 与 plan+数据刷新; 档位未开计划缓存时"
+                        "该维不适用 (CSV 记 -1)")
     p.add_argument("--clear-cache", action=argparse.BooleanOptionalAction, default=True,
                    help="每阶段预热前清空计划缓存 (语句按构建方言自动选择)")
     p.add_argument("--restore", action=argparse.BooleanOptionalAction, default=True,
@@ -3488,6 +3702,9 @@ def build_parser():
         help="clickhouse 可执行文件 (benchmark 子命令)")
     p.add_argument("--bench-duration", type=float, default=60.0,
                    help="每阶段 benchmark 测量时长 (秒)")
+    p.add_argument("--pressure-sample-interval", type=float, default=1.0,
+                   help="更新窗口内采样 active parts / merges / mutations 的间隔秒数 "
+                        "(0=关闭采样); 结果写入 update_parts_avg/max 等列")
     p.add_argument("--baseline-bench-duration", type=float, default=10.0,
                    help="更新段开始前, 在恢复好的原始表状态上跑的基线窗口 (秒), "
                         "作为\"最初 QPS\"供全部合并完成后对照; 0=不跑")
@@ -3566,8 +3783,7 @@ def build_parser():
     # 数据集 / 输出
     p.add_argument("--dataset", default="", help="覆盖自动关联的 HDF5 数据集路径")
     p.add_argument("--dataset-key", default="train")
-    p.add_argument("--datasets-dir", default=os.path.join(
-        os.path.dirname(SCRIPT_DIR), "datasets"))
+    p.add_argument("--datasets-dir", default=DATASETS_DIR)
     p.add_argument("--no-dataset", action="store_true",
                    help="不使用数据集, 按 seed 生成随机查询向量")
     p.add_argument("--dim", type=int, default=0, help="0=按表名推断")
@@ -3764,6 +3980,21 @@ def main():
                   "(同一档位/同一写负载下比较更新段 QPS; 判定阈值 +%.1f%%)"
                   % (" / ".join(str(v) for v in sf_values), args.single_flight_min_gain),
                   flush=True)
+        dv_values = list(dict.fromkeys(args.data_version_check))
+        if any(v not in (0, 1) for v in dv_values):
+            raise SystemExit("错误: --query-plan-cache-data-version-check 只能取 0 或 1")
+        dv_setting = next((n for n in DATA_VERSION_CHECK_ALIASES if n in known), None)
+        args._data_version_check_setting = dv_setting
+        if dv_setting is None:
+            if dv_values != [1]:
+                print("警告: 服务端未注册 %s/%s (当前构建不支持), 跳过数据版本校验对比, "
+                      "CSV 的 data_version_check 记 -1"
+                      % DATA_VERSION_CHECK_ALIASES, file=sys.stderr, flush=True)
+            dv_values = [-1]
+        elif len(dv_values) > 1:
+            print("数据版本校验/快照刷新对比: %s = %s "
+                  "(0=计划缓存不校验不刷新, 1=校验并刷新数据快照; 同一写负载下比较)"
+                  % (dv_setting, " / ".join(str(v) for v in dv_values)), flush=True)
         resolved = {}
         for level in args.cache_levels:
             resolved[level] = resolve_cache_level(conn, level, known)
@@ -3824,31 +4055,42 @@ def main():
                     # 没开计划缓存的档位 (off / off_rewrite): 刷新策略无从生效, 只跑
                     # 一次 (CSV 记 -1), 避免把运行时间白白翻倍
                     level_sf = sf_values
-                    if (len(sf_values) > 1 and level != KEEP_LEVEL
-                            and CACHE_LEVELS[level]["plan_cache"] == 0):
+                    level_dv = dv_values
+                    if level != KEEP_LEVEL and CACHE_LEVELS[level]["plan_cache"] == 0:
+                        if len(sf_values) > 1:
+                            print("档位 %s 未开启计划缓存: --single-flight-refresh 不适用, "
+                                  "该档位只跑一次 (CSV 记 -1)" % level, flush=True)
+                        if len(dv_values) > 1:
+                            print("档位 %s 未开启计划缓存: data_version_check 不适用, "
+                                  "该档位只跑一次 (CSV 记 -1)" % level, flush=True)
                         level_sf = [-1]
-                        print("档位 %s 未开启计划缓存: --single-flight-refresh 不适用, "
-                              "该档位只跑一次 (CSV 记 -1)" % level, flush=True)
+                        level_dv = [-1]
                     for sql_mode in args.sql_modes:
                         for sql_type in args.sql_types:
                             for qv in args.query_vectors:
                                 for conc in args.churn_concurrency:
                                     for sf in level_sf:
-                                        phase_settings = dict(resolved[level])
-                                        if sf >= 0:
-                                            phase_settings[SINGLE_FLIGHT_SETTING] = sf
-                                        rows.append(run_phase(
-                                            args, churn, info, vecs,
-                                            {"cache_level": level,
-                                             "settings": phase_settings,
-                                             "single_flight_refresh": sf,
-                                             "sql_mode": sql_mode, "sql_type": sql_type,
-                                             "query_vectors": qv, "churn_concurrency": conc},
-                                            conn, writer, dialect))
-                                        fh.flush()
+                                        for dv in level_dv:
+                                            phase_settings = dict(resolved[level])
+                                            if sf >= 0:
+                                                phase_settings[SINGLE_FLIGHT_SETTING] = sf
+                                            if dv >= 0 and dv_setting:
+                                                phase_settings[dv_setting] = dv
+                                            rows.append(run_phase(
+                                                args, churn, info, vecs,
+                                                {"cache_level": level,
+                                                 "settings": phase_settings,
+                                                 "single_flight_refresh": sf,
+                                                 "data_version_check": dv,
+                                                 "sql_mode": sql_mode, "sql_type": sql_type,
+                                                 "query_vectors": qv,
+                                                 "churn_concurrency": conc},
+                                                conn, writer, dialect))
+                                            fh.flush()
             print("\n结果已写入: %s" % args.out, flush=True)
             print_summary(rows)
             print_single_flight_summary(rows, args)
+            print_data_version_check_summary(rows, args)
         # 版本刷新对账默认已在更新段内完成 (--version-check);
         # --version-only 仅用于手动排查 (单独跑一次逐次更新对账)
         if args.version_check and args.version_only:

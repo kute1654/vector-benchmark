@@ -2,8 +2,10 @@
 
 本包是整个 benchmark 工程的顶层 Python 包，导入时完成两件事：
 
-1. 确定工程根目录 ``ROOT_DIR``，并派生 ``DATASETS_DIR``、
-   ``CONFIGURATIONS_DIR``、``RESULTS_DIR`` 三个约定目录（模块级全局状态）。
+1. 确定工程根目录 ``ROOT_DIR`` 与工作区根目录 ``WORKSPACE_DIR``，并派生
+   ``DATASETS_DIR``、``DATASETS_CONFIG_DIR``、``CONFIGURATIONS_DIR``、``RESULTS_DIR``
+   等约定目录（模块级全局状态）。数据集默认集中存放在工作区 ``datasets/``，
+   实验结果默认集中输出到工作区 ``results/vector-benchmark/``。
 2. 对外导出脚本式引擎（``BaseEngine`` 及其子类）、引擎注册表
    ``ENGINE_REGISTRY`` / 工厂 ``get_engine``，以及 ANN H5 数据集读取器。
 
@@ -110,9 +112,17 @@ def get_root_dir():
 
 # ---- 模块级路径常量：导入时求值一次，全工程复用 ----
 ROOT_DIR = get_root_dir()
-DATASETS_DIR = ROOT_DIR / "datasets"
+# 源码布局: <workspace>/vector-benchmark/benchmark -> WORKSPACE_DIR = <workspace>
+WORKSPACE_DIR = Path(os.environ.get("BENCHMARK_WORKSPACE_DIR", str(ROOT_DIR.parent.parent)))
+# 所有数据集集中在工作区 datasets/ 下（配置里的 downloads/... 相对该目录解析）
+DATASETS_DIR = Path(os.environ.get("BENCHMARK_DATASETS_DIR", str(WORKSPACE_DIR / "datasets")))
+# 数据集配置 JSON 仍保存在工程内的 datasets/datasets.json
+DATASETS_CONFIG_DIR = ROOT_DIR / "datasets"
 CONFIGURATIONS_DIR = ROOT_DIR / "configurations"
-RESULTS_DIR = ROOT_DIR / "results"
+# 实验结果统一输出到工作区 results/vector-benchmark/
+RESULTS_DIR = Path(
+    os.environ.get("BENCHMARK_RESULTS_DIR", str(WORKSPACE_DIR / "results" / "vector-benchmark"))
+)
 
 __all__ = [
     "BaseEngine",
@@ -124,7 +134,9 @@ __all__ = [
     "get_engine",
     "AnnH5Reader",
     "ROOT_DIR",
+    "WORKSPACE_DIR",
     "DATASETS_DIR",
+    "DATASETS_CONFIG_DIR",
     "CONFIGURATIONS_DIR",
     "RESULTS_DIR",
 ]

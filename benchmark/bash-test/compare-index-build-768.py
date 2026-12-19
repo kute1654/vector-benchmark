@@ -117,7 +117,7 @@ def read_result(path):
 def run_once(args, entry, m, repeat):
     """跑一次 run.py，返回 (row_dict, ok)。"""
     benchmark_dir = args.benchmark_dir
-    results_dir = os.path.join(benchmark_dir, "results", "json")
+    results_dir = args.results_dir
     engine = entry["engine"]
     name = entry["name"]
 
@@ -300,7 +300,11 @@ def parse_args():
 def main():
     args = parse_args()
     args.benchmark_dir = os.path.abspath(args.benchmark_dir)
-    results_csv_dir = os.path.join(args.benchmark_dir, "results", "csv")
+    workspace_dir = os.path.dirname(os.path.dirname(args.benchmark_dir))
+    args.results_dir = os.environ.get(
+        "BENCHMARK_RESULTS_DIR", os.path.join(workspace_dir, "results", "vector-benchmark")
+    )
+    results_csv_dir = os.path.join(args.results_dir, "csv")
     args.output = args.output or os.path.join(results_csv_dir, "index-build-compare-768.csv")
     args.log_dir = args.log_dir or os.path.join(results_csv_dir, "index-build-logs")
 

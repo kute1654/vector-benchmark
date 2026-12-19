@@ -20,7 +20,7 @@ import json
 import os
 import sys
 
-from benchmark import CONFIGURATIONS_DIR, DATASETS_DIR
+from benchmark import CONFIGURATIONS_DIR, DATASETS_CONFIG_DIR
 
 
 def read_engine_configs() -> dict:
@@ -87,7 +87,7 @@ def read_dataset_config():
     因此没有逐条容错；文件缺失或 JSON 非法会直接抛异常。
     """
     all_configs = {}
-    datasets_config_path = DATASETS_DIR / "datasets.json"
+    datasets_config_path = DATASETS_CONFIG_DIR / "datasets.json"
     with open(datasets_config_path, "r") as fd:
         configs = json.load(fd)
         for config in configs:

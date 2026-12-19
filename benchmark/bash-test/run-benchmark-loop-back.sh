@@ -184,7 +184,7 @@ CH_DIST="${CH_DIST:-}"                      # 空=按表自动匹配 datasets.js
 CH_CONFIRM="${CH_CONFIRM:-y}"
 
 PYTHON="${PYTHON:-$(command -v python || command -v python3)}"
-RESULTS_DIR="${RESULTS_DIR:-/home/vector-benchmark/benchmark/results/csv}"
+RESULTS_DIR="${RESULTS_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../results/csv" && pwd)}"
 
 # ---- pgvector 相关路径 ----
 PG_BENCH="${PG_BENCH:-/home/vector-benchmark/benchmark/bash-test/pgvector-benchmark.sh}"

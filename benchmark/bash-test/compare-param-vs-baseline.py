@@ -6,10 +6,11 @@ vector-query-plan-cache 分支 (plan_mode=raw) 在 768 维表上的缓存收益�
 """
 import csv
 import collections
+import os
 import statistics
 import sys
 
-CSV_DIR = "/home/vector-benchmark/benchmark/results/csv" if sys.platform != "win32" else "."
+CSV_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "results", "csv"))
 BASELINE = f"{CSV_DIR}/myscale-benchmark-results-cache.csv"
 NEW = f"{CSV_DIR}/myscale-benchmark-results.csv"
 
